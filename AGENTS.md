@@ -112,15 +112,16 @@ answer is worse than none. These follow go-tari-grpc-lib's own rules for its Oot
 - `internal/indexerclient` — REST client for the `tari_indexer` API surface above. Model on
   `go-tari-explorer/internal/nodeclient`'s multi-host-with-failover pattern if multiple indexer
   instances are ever configured, but v1 can be single-endpoint per network.
-- `internal/vnclient` — JSON-RPC client for validator-node health/committee endpoints.
 - `internal/db` — Postgres access + embedded-SQL migration runner, same hand-rolled pattern as
   `go-tari-explorer/internal/db` (don't pull in golang-migrate for v1; the migration files are
   already named in its convention so it's a drop-in swap later if ever needed).
 - `internal/explorer` — walks/polls the indexer for blocks, substates, transactions, template
   catalogue entries, UTXO updates; upserts into Postgres. One-shot backfill + polling follow
   modes, same shape as `go-tari-explorer/internal/indexer`.
-- `internal/vnhealth` — polls validator-node JSON-RPC for committee membership, consensus
-  status, connection counts; upserts into Postgres, keyed by validator identity + epoch.
+- `internal/vnhealth` — polls validator-node JSON-RPC (go-tari-grpc-lib's `ootle/validatornode`
+  client) for committee membership, consensus status, connection counts; upserts into Postgres,
+  keyed by validator identity + epoch. Skips, writing nothing, a node whose `get_identity` names
+  another Ootle network than `Config.ResolveOotleNetwork`'s. Names endpoints `vn[i]`, never by URL.
 - `internal/burnclaim` — L1 side: watches L1 base-node for burn UTXOs (special-flagged, per
   the tari-ootle README's manual burn/claim flow) via `go-tari-grpc-lib`. L2 side: watches the
   indexer for claim transactions referencing a burn proof. Joins the two; flags a burn as
@@ -152,7 +153,7 @@ answer is worse than none. These follow go-tari-grpc-lib's own rules for its Oot
 3. `internal/indexerclient` + `internal/explorer` — the indexer-polling subsystem, since
    everything else in this repo either depends on it or is independent of it. Get this real
    and working against a live testnet indexer before building the others.
-4. `internal/vnclient` + `internal/vnhealth` — validator health, independent subsystem.
+4. `internal/vnhealth` — validator health, independent subsystem.
 5. `internal/burnclaim` — depends on both L1 GRPC (`go-tari-grpc-lib`) and the indexer client
    from step 3.
 6. `internal/registry` — independent subsystem, template metadata server client.

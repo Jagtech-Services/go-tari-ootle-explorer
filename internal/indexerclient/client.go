@@ -8,8 +8,8 @@
 //
 // Deliberately NOT covered here (later dispatches per AGENTS.md's build order):
 // transaction/substate/UTXO/burn-claim routes (internal/burnclaim), and anything
-// validator-JSON-RPC-shaped (internal/vnclient/internal/vnhealth talk to
-// tari_validator_node directly, not the indexer).
+// validator-JSON-RPC-shaped (internal/vnhealth talks to tari_validator_node
+// directly, through go-tari-grpc-lib's ootle/validatornode client, not the indexer).
 //
 // Every method takes a context.Context (for caller-driven cancellation/timeouts on top
 // of this client's own request timeout) and returns one of three typed errors -

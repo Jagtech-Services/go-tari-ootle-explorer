@@ -2,9 +2,9 @@ package registrymetaclient
 
 import "fmt"
 
-// This file defines the same three-way error split as internal/indexerclient/errors.go
-// and internal/vnclient/errors.go, for consistency across this repo's three "talk to
-// an upstream Tari-ecosystem HTTP service" clients:
+// This file defines the same three-way error split as internal/indexerclient/errors.go,
+// for consistency across this repo's "talk to an upstream Tari-ecosystem HTTP service"
+// clients:
 //
 //   - NetworkError: the HTTP request itself failed (dial/TLS/timeout/connection reset/
 //     context cancellation) - the metadata server was never reached.
@@ -12,7 +12,7 @@ import "fmt"
 //     status.
 //   - DecodeError: the response came back 2xx but didn't decode into the expected Go
 //     struct. Notably more likely to fire against THIS server than against
-//     indexerclient/vnclient: this server's own frontend is a single-page app with a
+//     tari_indexer: this server's own frontend is a single-page app with a
 //     catch-all route (confirmed live - see client.go's doc comment), so a wrong
 //     path/typo doesn't reliably surface as a clean 404 the way tari_indexer's REST
 //     API does; it can come back 200 with the SPA's HTML shell instead, which fails

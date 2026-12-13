@@ -1,13 +1,14 @@
-// Package vnhealth polls internal/vnclient across every configured validator-node
-// JSON-RPC endpoint and upserts the results into Postgres (via internal/db) - the
-// validator-health-polling subsystem for v1's `validators` table, per AGENTS.md's
-// build order.
+// Package vnhealth polls every configured tari_validator_node's JSON-RPC API through
+// go-tari-grpc-lib's ootle/validatornode client and upserts the results into Postgres
+// (via internal/db): the validator-health-polling subsystem for v1's `validators`
+// table, per AGENTS.md's build order.
 //
-// IMPORTANT, per DISPATCH_BRIEF.md: no live tari_validator_node JSON-RPC endpoint was
-// reachable in this environment to test this package against a real running node -
-// see internal/vnclient's package doc for the same callout on the client this package
-// depends on. This package's own tests are entirely mock-based (a fake VNClient, no
-// real network or JSON-RPC involved).
+// The library mirrors the v0.57.0 node's JSON-RPC types and decodes every answer
+// strictly: a missing member, a value of the wrong form or an oversize answer is an
+// error wrapping validatornode.ErrInvalidResponse, never a zero value. This package's
+// tests run the real client against an httptest server that answers with the
+// library's own v0.57 fixtures (vnhealth_wire_test.go), and against a fake VNClient.
+// No live validator node was reachable when this package was written.
 //
 // Two modes, matching internal/explorer's own Backfill/Follow split (see that
 // package's doc comment) even though this package only has one meaningful mode: a
@@ -23,36 +24,42 @@
 // fails, the endpoint is considered unreachable/unhealthy for this poll and skipped
 // entirely - no partial row is written, since there is no public_key to key it on.
 //
+// get_identity also names the network the node takes part in: its protocol_version
+// is its peer-to-peer swarm's "/tari/<network>/<version>", and the node's own
+// networking drops peers whose protocol version names another network
+// (validatornode.GetIdentityResponse.Network). A node of another Ootle network than
+// the one this explorer records, or one whose protocol_version names no network, is
+// skipped the same way, with an error wrapping ErrWrongNetwork: its epochs and
+// committees are not this network's.
+//
 // If get_identity succeeds, every other method is polled best-effort: a failure from
 // any of them is logged and skipped, never aborts the whole poll for that endpoint
 // (independent, additive enrichment - not a required chain), per the merge semantics
 // UpsertValidatorHealth (internal/db) provides.
 //
-// # Why get_committee is NOT part of this poll, despite being a real vnclient method
+// Endpoints are named in logs and errors by their label ("vn[0]" for the first
+// configured URL), followed by the node's public key once get_identity has answered,
+// never by their URL, which can carry credentials (see NewEndpoints).
+//
+// # Why get_committee is NOT part of this poll
 //
 // DISPATCH_BRIEF.md's method list includes get_committee as something to poll for
-// shard_group enrichment. Reading the real response shapes (see
-// internal/vnclient/types.go's GetCommitteeResponse doc comment) shows this doesn't
-// actually work the way the brief assumed:
-//   - GetCommitteeResponse carries a flat committee MEMBER LIST with no shard_group
-//     field anywhere on it (confirmed against both GetCommitteeResponse and
-//     Committee<TAddr> in the real Rust source) - there is nothing in this response to
-//     populate shard_group_start/end_inclusive FROM.
+// shard_group enrichment. The real response shapes show this doesn't work the way the
+// brief assumed:
+//   - get_committee's answer is a flat committee MEMBER LIST with no shard_group field
+//     anywhere on it (validatornode.GetCommitteeResponse; Committee<TAddr> in the Rust
+//     source) - there is nothing in it to populate shard_group_start/end_inclusive
+//     FROM.
 //   - The request itself (GetCommitteeRequest{epoch, substate_address}) needs a
 //     substate_address the caller must already know - there's no "get my own
-//     committee" variant. The real handler that WOULD answer that
-//     ("this validator's own current shard_group") is get_epoch_manager_stats's
-//     committee_info field instead (confirmed against handlers.rs's
-//     get_epoch_manager_stats, which populates CommitteeInfo from
+//     committee" variant. The real handler that WOULD answer that ("this validator's
+//     own current shard_group") is get_epoch_manager_stats's committee_info field
+//     instead (handlers.rs's get_epoch_manager_stats populates CommitteeInfo from
 //     epoch_manager.get_local_committee_info - explicitly the LOCAL, i.e. this
 //     validator's own, committee).
 //
 // So this package uses get_epoch_manager_stats for shard_group enrichment (see
-// pollOne) and doesn't call get_committee at all - internal/vnclient still exposes it
-// correctly (a later dispatch, e.g. internal/server showing an arbitrary committee's
-// membership for a given substate address, is a legitimate use), it's just not part
-// of THIS package's health-polling flow. Flagged here explicitly since it's a
-// deliberate deviation from DISPATCH_BRIEF.md's literal method list, not an oversight.
+// pollOne) and doesn't call get_committee at all.
 //
 // get_comms_stats/get_connections are polled for observability (logged) but have no
 // corresponding validators-table column in v1's schema, so their results aren't
@@ -66,19 +73,30 @@ import (
 	"log"
 	"time"
 
+	"github.com/Jagtech-Services/go-tari-grpc-lib/v3/ootle"
+	"github.com/Jagtech-Services/go-tari-grpc-lib/v3/ootle/validatornode"
+
 	"github.com/Jagtech-Services/go-tari-ootle-explorer/internal/db"
-	"github.com/Jagtech-Services/go-tari-ootle-explorer/internal/vnclient"
 )
 
-// VNClient is the subset of *vnclient.Client's methods VNHealth needs.
-// *vnclient.Client satisfies this interface as-is; tests supply a fake.
+// VNTimeout bounds each JSON-RPC call to a validator node: the timeout the in-repo
+// client this package used before go-tari-grpc-lib's had.
+const VNTimeout = 15 * time.Second
+
+// ErrWrongNetwork is wrapped into the error of a poll whose node takes part in another
+// Ootle network than the one this explorer records, or whose get_identity answer names
+// no network this package can read. Such a poll writes nothing.
+var ErrWrongNetwork = errors.New("vnhealth: validator node is not on this network")
+
+// VNClient is the subset of go-tari-grpc-lib's *validatornode.Client that VNHealth
+// needs. *validatornode.Client satisfies it as-is; tests supply a fake.
 type VNClient interface {
-	GetIdentity(ctx context.Context) (*vnclient.GetIdentityResponse, error)
-	GetConsensusStatus(ctx context.Context) (*vnclient.GetConsensusStatusResponse, error)
-	GetEpochManagerStats(ctx context.Context) (*vnclient.GetEpochManagerStatsResponse, error)
-	GetAllVns(ctx context.Context, epoch uint64) (*vnclient.GetAllVnsResponse, error)
-	GetCommsStats(ctx context.Context) (*vnclient.GetCommsStatsResponse, error)
-	GetConnections(ctx context.Context) (*vnclient.GetConnectionsResponse, error)
+	GetIdentity(ctx context.Context) (*validatornode.GetIdentityResponse, error)
+	GetConsensusStatus(ctx context.Context) (*validatornode.GetConsensusStatusResponse, error)
+	GetEpochManagerStats(ctx context.Context) (*validatornode.GetEpochManagerStatsResponse, error)
+	GetAllVNs(ctx context.Context, epoch uint64) (*validatornode.GetAllVNsResponse, error)
+	GetCommsStats(ctx context.Context) (*validatornode.GetCommsStatsResponse, error)
+	GetConnections(ctx context.Context) (*validatornode.GetConnectionsResponse, error)
 }
 
 // Store is the subset of *db.DB's methods VNHealth needs to persist what it polls.
@@ -87,19 +105,38 @@ type Store interface {
 	UpsertValidatorHealth(ctx context.Context, v db.ValidatorHealth) error
 }
 
-// Endpoint pairs a configured validator JSON-RPC URL (config.NetworkConfig's
-// ValidatorJSONRPCURLs[i] - kept here purely for logging/error-attribution, never
-// re-parsed or re-dialed by this package directly) with the VNClient constructed
-// against it.
+// Endpoint is one configured validator node.
 type Endpoint struct {
-	URL    string
+	// Label names the endpoint in logs and errors: "vn[i]" for the i-th configured
+	// URL (config.NetworkConfig.ValidatorJSONRPCURLs[i]). The URL itself is never
+	// kept here, so that it cannot reach a log line.
+	Label  string
 	Client VNClient
+}
+
+// NewEndpoints builds one Endpoint per configured validator JSON-RPC URL, labelled by
+// its index ("vn[0]", "vn[1]", ...), with go-tari-grpc-lib's validatornode client and
+// opts. It fails on the first URL the client refuses (a scheme other than http or
+// https, say); the error names the endpoint's label, never the URL, which may carry
+// credentials.
+func NewEndpoints(urls []string, opts ...validatornode.Option) ([]Endpoint, error) {
+	endpoints := make([]Endpoint, 0, len(urls))
+	for i, u := range urls {
+		label := fmt.Sprintf("vn[%d]", i)
+		client, err := validatornode.New(u, opts...)
+		if err != nil {
+			return nil, fmt.Errorf("vnhealth: validator endpoint %s: %w", label, err)
+		}
+		endpoints = append(endpoints, Endpoint{Label: label, Client: client})
+	}
+	return endpoints, nil
 }
 
 // VNHealth bundles the dependencies needed to poll every configured VN endpoint and
 // persist the result. Construct with New.
 type VNHealth struct {
 	endpoints []Endpoint
+	network   ootle.Network
 	store     Store
 
 	// warnedNoEndpoints ensures the "no VN endpoints configured" log line (see Poll)
@@ -109,17 +146,20 @@ type VNHealth struct {
 	warnedNoEndpoints bool
 }
 
-// New constructs a VNHealth. endpoints may be empty - see Poll's doc comment for how
-// that's handled.
-func New(endpoints []Endpoint, store Store) *VNHealth {
-	return &VNHealth{endpoints: endpoints, store: store}
+// New constructs a VNHealth that records what the nodes at endpoints say about
+// network, the Ootle network this explorer records (config.Config.ResolveOotleNetwork):
+// a node that takes part in another network is skipped (ErrWrongNetwork). endpoints
+// may be empty - see Poll's doc comment for how that's handled.
+func New(endpoints []Endpoint, network ootle.Network, store Store) *VNHealth {
+	return &VNHealth{endpoints: endpoints, network: network, store: store}
 }
 
 // Poll runs a single polling pass across every configured endpoint. Each endpoint is
 // independent: one endpoint's failure is logged and does not prevent the others from
 // being polled. Returns a joined (errors.Join) error if any endpoint's poll failed,
-// primarily so Follow's own per-tick logging has something concrete to report - the
-// data for every OTHER, successfully-polled endpoint is still persisted regardless.
+// each prefixed with its endpoint's label, primarily so Follow's own per-tick logging
+// has something concrete to report - the data for every OTHER, successfully-polled
+// endpoint is still persisted regardless.
 //
 // If no VN endpoints are configured for the active network (endpoints is empty - a
 // valid, expected state, e.g. this repo's own current environment which only has a
@@ -140,8 +180,8 @@ func (h *VNHealth) Poll(ctx context.Context) error {
 	var errs []error
 	for _, ep := range h.endpoints {
 		if err := h.pollOne(ctx, ep); err != nil {
-			log.Printf("vnhealth: poll %s: %v", ep.URL, err)
-			errs = append(errs, fmt.Errorf("%s: %w", ep.URL, err))
+			log.Printf("vnhealth: poll %s: %v", ep.Label, err)
+			errs = append(errs, fmt.Errorf("%s: %w", ep.Label, err))
 		}
 	}
 	return errors.Join(errs...)
@@ -168,33 +208,51 @@ func (h *VNHealth) Follow(ctx context.Context, pollInterval time.Duration) error
 	}
 }
 
+// checkNetwork returns nil when the node identity describes takes part in want, and
+// otherwise an error wrapping ErrWrongNetwork.
+func checkNetwork(identity *validatornode.GetIdentityResponse, want ootle.Network) error {
+	got, err := identity.Network()
+	if err != nil {
+		return fmt.Errorf("%w: %w", ErrWrongNetwork, err)
+	}
+	if got != want {
+		return fmt.Errorf("%w: the node takes part in %s, this explorer records %s", ErrWrongNetwork, got, want)
+	}
+	return nil
+}
+
 // pollOne runs a single endpoint's poll: get_identity first (cheapest liveness
-// check - see this package's doc comment); if that fails, the endpoint is skipped
-// entirely for this poll. Otherwise every other method is polled best-effort and
-// merged into a single UpsertValidatorHealth call for this validator's own row, plus
-// (when an epoch is known) a best-effort last_seen_epoch enrichment pass across the
-// full roster from get_all_vns.
+// check - see this package's doc comment); if that fails, or names another network,
+// the endpoint is skipped entirely for this poll. Otherwise every other method is
+// polled best-effort and merged into a single UpsertValidatorHealth call for this
+// validator's own row, plus (when an epoch is known) a best-effort last_seen_epoch
+// enrichment pass across the full roster from get_all_vns.
 func (h *VNHealth) pollOne(ctx context.Context, ep Endpoint) error {
 	identity, err := ep.Client.GetIdentity(ctx)
 	if err != nil {
 		return fmt.Errorf("get_identity: %w", err)
 	}
+	if err := checkNetwork(identity, h.network); err != nil {
+		return err
+	}
 
-	health := db.ValidatorHealth{PublicKey: identity.PublicKey}
+	self := identity.PublicKey.String()
+	who := ep.Label + " (" + self + ")"
+	health := db.ValidatorHealth{PublicKey: self}
 	var knownEpoch *uint64
 
 	if status, err := ep.Client.GetConsensusStatus(ctx); err != nil {
-		log.Printf("vnhealth: %s: get_consensus_status: %v (continuing with partial data)", ep.URL, err)
+		log.Printf("vnhealth: %s: get_consensus_status: %v (continuing with partial data)", who, err)
 	} else {
 		epoch := status.Epoch
-		state := status.State
+		state := string(status.State)
 		health.LastSeenEpoch = &epoch
 		health.ConsensusStatus = &state
 		knownEpoch = &epoch
 	}
 
 	if stats, err := ep.Client.GetEpochManagerStats(ctx); err != nil {
-		log.Printf("vnhealth: %s: get_epoch_manager_stats: %v (continuing with partial data)", ep.URL, err)
+		log.Printf("vnhealth: %s: get_epoch_manager_stats: %v (continuing with partial data)", who, err)
 	} else if stats.CommitteeInfo != nil {
 		// See this package's doc comment for why CommitteeInfo (not get_committee)
 		// is the real source for this validator's OWN shard_group.
@@ -210,7 +268,7 @@ func (h *VNHealth) pollOne(ctx context.Context, ep Endpoint) error {
 	}
 
 	if err := h.store.UpsertValidatorHealth(ctx, health); err != nil {
-		return fmt.Errorf("upsert validator health for %s: %w", identity.PublicKey, err)
+		return fmt.Errorf("upsert validator health for %s: %w", self, err)
 	}
 
 	// Best-effort: enrich the FULL roster's last_seen_epoch from get_all_vns, when an
@@ -218,19 +276,20 @@ func (h *VNHealth) pollOne(ctx context.Context, ep Endpoint) error {
 	// whole poll - this validator's own row (above) is the one piece of data this
 	// endpoint is authoritative for; the rest of the roster is supplementary.
 	if knownEpoch != nil {
-		if vns, err := ep.Client.GetAllVns(ctx, *knownEpoch); err != nil {
-			log.Printf("vnhealth: %s: get_all_vns: %v", ep.URL, err)
+		if vns, err := ep.Client.GetAllVNs(ctx, *knownEpoch); err != nil {
+			log.Printf("vnhealth: %s: get_all_vns: %v", who, err)
 		} else {
 			epoch := *knownEpoch
-			for _, vn := range vns.Vns {
-				if vn.PublicKey == identity.PublicKey {
+			for _, vn := range vns.VNs {
+				key := vn.PublicKey.String()
+				if key == self {
 					continue // already fully upserted above
 				}
 				if err := h.store.UpsertValidatorHealth(ctx, db.ValidatorHealth{
-					PublicKey:     vn.PublicKey,
+					PublicKey:     key,
 					LastSeenEpoch: &epoch,
 				}); err != nil {
-					log.Printf("vnhealth: %s: upsert roster entry %s: %v", ep.URL, vn.PublicKey, err)
+					log.Printf("vnhealth: %s: upsert roster entry %s: %v", who, key, err)
 				}
 			}
 		}
@@ -239,14 +298,16 @@ func (h *VNHealth) pollOne(ctx context.Context, ep Endpoint) error {
 	// get_comms_stats/get_connections: observability-only for v1 - see this
 	// package's doc comment for why there's no validators-table column for either.
 	if comms, err := ep.Client.GetCommsStats(ctx); err != nil {
-		log.Printf("vnhealth: %s: get_comms_stats: %v", ep.URL, err)
+		log.Printf("vnhealth: %s: get_comms_stats: %v", who, err)
 	} else {
-		log.Printf("vnhealth: %s: comms status = %s", ep.URL, comms.ConnectionStatus)
+		// The node writes connection_status as free text: quoted, so that it cannot
+		// start a log line of its own.
+		log.Printf("vnhealth: %s: comms status = %q", who, comms.ConnectionStatus)
 	}
 	if conns, err := ep.Client.GetConnections(ctx); err != nil {
-		log.Printf("vnhealth: %s: get_connections: %v", ep.URL, err)
+		log.Printf("vnhealth: %s: get_connections: %v", who, err)
 	} else {
-		log.Printf("vnhealth: %s: %d active connection(s)", ep.URL, len(conns.Connections))
+		log.Printf("vnhealth: %s: %d active connection(s)", who, len(conns.Connections))
 	}
 
 	return nil
