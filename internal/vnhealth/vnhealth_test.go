@@ -154,6 +154,7 @@ func (f *fakeStore) UpsertValidatorHealth(ctx context.Context, v db.ValidatorHea
 	return nil
 }
 
+// find returns the first upsert for publicKey: for the polled node, its own row.
 func (f *fakeStore) find(publicKey string) (db.ValidatorHealth, bool) {
 	for _, u := range f.upserts {
 		if u.PublicKey == publicKey {
@@ -161,6 +162,17 @@ func (f *fakeStore) find(publicKey string) (db.ValidatorHealth, bool) {
 		}
 	}
 	return db.ValidatorHealth{}, false
+}
+
+// count returns the number of upserts for publicKey.
+func (f *fakeStore) count(publicKey string) int {
+	n := 0
+	for _, u := range f.upserts {
+		if u.PublicKey == publicKey {
+			n++
+		}
+	}
+	return n
 }
 
 // sampleIdentity is the get_identity answer of an esmeralda node whose public key is
@@ -316,8 +328,170 @@ func TestPoll_FullySuccessfulPoll_UpsertsSelfAndEnrichesRoster(t *testing.T) {
 		t.Errorf("getCommsStatsCalls/getConnectionsCalls = %d/%d, want 1/1 (observability calls, always attempted)",
 			client.getCommsStatsCalls, client.getConnectionsCalls)
 	}
-	if want := "vnhealth: vn[0] (" + selfKeyHex + "): comms status = \"Online\""; !strings.Contains(logBuf.String(), want) {
-		t.Errorf("log = %q, want it to contain %q", logBuf.String(), want)
+	for _, want := range []string{
+		"vnhealth: vn[0] (" + selfKeyHex + "): consensus \"Running\" at epoch 10990, height 1794",
+		"vnhealth: vn[0] (" + selfKeyHex + "): comms status = \"Online\"",
+	} {
+		if !strings.Contains(logBuf.String(), want) {
+			t.Errorf("log = %q, want it to contain %q", logBuf.String(), want)
+		}
+	}
+}
+
+// committeeStats is a get_epoch_manager_stats answer for a node registered in the
+// current epoch, in the shard group start-end of a P256 network of two committees.
+func committeeStats(epoch uint64, start, end uint32) *validatornode.GetEpochManagerStatsResponse {
+	return &validatornode.GetEpochManagerStatsResponse{
+		CurrentEpoch:              epoch,
+		IsValid:                   true,
+		IsInitialScanningComplete: true,
+		CommitteeInfo: &validatornode.CommitteeInfo{
+			NumShards:            validatornode.P256,
+			NumShardGroupMembers: 4,
+			NumCommittees:        2,
+			ShardGroup:           validatornode.ShardGroup{Start: start, EndInclusive: end},
+			Epoch:                epoch,
+			TotalPower:           4,
+		},
+	}
+}
+
+// TestPoll_ConsensusInitialising_NoEpochZero: while consensus has not entered an epoch
+// its epoch is 0 (the pacemaker's default view). The own row takes the epoch manager's
+// epoch with its shard group, and get_all_vns is asked for that epoch, never for 0.
+func TestPoll_ConsensusInitialising_NoEpochZero(t *testing.T) {
+	captureLog(t)
+	client := healthyClient(t, selfKeyHex)
+	client.consensusStatus = &validatornode.GetConsensusStatusResponse{Epoch: 0, Height: 0, State: validatornode.ConsensusInitialising}
+	client.epochManagerStats = committeeStats(10990, 1, 128)
+	store := newFakeStore()
+
+	if err := New([]Endpoint{{Label: "vn[0]", Client: client}}, ootle.Esmeralda, store).Poll(context.Background()); err != nil {
+		t.Fatalf("Poll() error = %v", err)
+	}
+	self, _ := store.find(selfKeyHex)
+	if self.LastSeenEpoch == nil || *self.LastSeenEpoch != 10990 ||
+		self.ShardGroupStart == nil || *self.ShardGroupStart != 1 || self.ShardGroupEndInclusive == nil || *self.ShardGroupEndInclusive != 128 {
+		t.Errorf("self = %+v, want epoch 10990 and shard group 1-128", self)
+	}
+	if self.ConsensusStatus == nil || *self.ConsensusStatus != "Initialising" {
+		t.Errorf("self.ConsensusStatus = %v, want Initialising", self.ConsensusStatus)
+	}
+	if client.getAllVNsCalls != 1 || client.lastAllVNsEpoch != 10990 {
+		t.Errorf("get_all_vns called %d time(s), last for epoch %d; want once, for 10990", client.getAllVNsCalls, client.lastAllVNsEpoch)
+	}
+}
+
+// TestPoll_IdleNoCommittee_NoEpoch: a node in no committee (committee_info null, as
+// in the library's get_consensus_status_no_committee and
+// get_epoch_manager_stats_unregistered fixtures) records its consensus state only.
+func TestPoll_IdleNoCommittee_NoEpoch(t *testing.T) {
+	captureLog(t)
+	client := healthyClient(t, selfKeyHex)
+	client.consensusStatus = &validatornode.GetConsensusStatusResponse{Epoch: 10990, Height: 0, State: validatornode.ConsensusIdle}
+	client.epochManagerStats = &validatornode.GetEpochManagerStatsResponse{CurrentEpoch: 10990, IsInitialScanningComplete: true}
+	store := newFakeStore()
+
+	if err := New([]Endpoint{{Label: "vn[0]", Client: client}}, ootle.Esmeralda, store).Poll(context.Background()); err != nil {
+		t.Fatalf("Poll() error = %v", err)
+	}
+	self, _ := store.find(selfKeyHex)
+	if self.LastSeenEpoch != nil || self.ShardGroupStart != nil || self.ShardGroupEndInclusive != nil {
+		t.Errorf("self = %+v, want no epoch and no shard group", self)
+	}
+	if self.ConsensusStatus == nil || *self.ConsensusStatus != "Idle" {
+		t.Errorf("self.ConsensusStatus = %v, want Idle", self.ConsensusStatus)
+	}
+	if client.lastAllVNsEpoch != 10990 {
+		t.Errorf("get_all_vns epoch = %d, want the epoch manager's 10990", client.lastAllVNsEpoch)
+	}
+}
+
+// TestPoll_EpochAndShardGroupComeFromCommitteeInfo: at an epoch boundary consensus can
+// still be in the previous epoch. The own row's epoch is the one its shard group is
+// for, committee_info's, not the consensus epoch.
+func TestPoll_EpochAndShardGroupComeFromCommitteeInfo(t *testing.T) {
+	captureLog(t)
+	client := healthyClient(t, selfKeyHex)
+	client.consensusStatus = &validatornode.GetConsensusStatusResponse{Epoch: 10989, Height: 2210, State: validatornode.ConsensusRunning}
+	client.epochManagerStats = committeeStats(10990, 129, 256)
+	client.allVNs = &validatornode.GetAllVNsResponse{VNs: []validatornode.BaseLayerValidatorNode{
+		{PublicKey: mustKey(t, selfKeyHex), ShardKey: mustShardKey(t, selfShardKeyHex)},
+		{PublicKey: mustKey(t, otherKeyHex), ShardKey: mustShardKey(t, otherShardKeyHex)},
+	}}
+	store := newFakeStore()
+
+	if err := New([]Endpoint{{Label: "vn[0]", Client: client}}, ootle.Esmeralda, store).Poll(context.Background()); err != nil {
+		t.Fatalf("Poll() error = %v", err)
+	}
+	self, _ := store.find(selfKeyHex)
+	if self.LastSeenEpoch == nil || *self.LastSeenEpoch != 10990 ||
+		self.ShardGroupStart == nil || *self.ShardGroupStart != 129 || self.ShardGroupEndInclusive == nil || *self.ShardGroupEndInclusive != 256 {
+		t.Errorf("self = %+v, want epoch 10990 with shard group 129-256", self)
+	}
+	if client.lastAllVNsEpoch != 10990 {
+		t.Errorf("get_all_vns epoch = %d, want 10990", client.lastAllVNsEpoch)
+	}
+	if n := store.count(selfKeyHex); n != 1 {
+		t.Errorf("%d upserts for the node, want 1: its roster entry adds nothing to its own row", n)
+	}
+	if other, ok := store.find(otherKeyHex); !ok || other.LastSeenEpoch == nil || *other.LastSeenEpoch != 10990 {
+		t.Errorf("other = %+v (found %v), want last_seen_epoch 10990", other, ok)
+	}
+}
+
+// TestPoll_StatsFail_RosterOfRunningConsensusEpoch: without get_epoch_manager_stats
+// the own row gets no epoch, but the roster is asked for the consensus epoch while
+// consensus is Running, and the node's own roster entry records that epoch.
+func TestPoll_StatsFail_RosterOfRunningConsensusEpoch(t *testing.T) {
+	captureLog(t)
+	client := healthyClient(t, selfKeyHex)
+	client.consensusStatus = &validatornode.GetConsensusStatusResponse{Epoch: 10990, Height: 1794, State: validatornode.ConsensusRunning}
+	client.epochManagerStatsErr = errors.New("get_epoch_manager_stats: timeout")
+	client.allVNs = &validatornode.GetAllVNsResponse{VNs: []validatornode.BaseLayerValidatorNode{
+		{PublicKey: mustKey(t, selfKeyHex), ShardKey: mustShardKey(t, selfShardKeyHex)},
+	}}
+	store := newFakeStore()
+
+	if err := New([]Endpoint{{Label: "vn[0]", Client: client}}, ootle.Esmeralda, store).Poll(context.Background()); err != nil {
+		t.Fatalf("Poll() error = %v", err)
+	}
+	if len(store.upserts) != 2 {
+		t.Fatalf("upserts = %+v, want the own row then the node's roster entry", store.upserts)
+	}
+	own, roster := store.upserts[0], store.upserts[1]
+	if own.LastSeenEpoch != nil || own.ShardGroupStart != nil || own.ConsensusStatus == nil || *own.ConsensusStatus != "Running" {
+		t.Errorf("own row = %+v, want status Running only", own)
+	}
+	if roster.PublicKey != selfKeyHex || roster.LastSeenEpoch == nil || *roster.LastSeenEpoch != 10990 || roster.ShardGroupStart != nil || roster.ConsensusStatus != nil {
+		t.Errorf("roster entry = %+v, want the node at epoch 10990 only", roster)
+	}
+	if client.lastAllVNsEpoch != 10990 {
+		t.Errorf("get_all_vns epoch = %d, want the consensus epoch 10990", client.lastAllVNsEpoch)
+	}
+}
+
+// TestPoll_StatsFail_ConsensusNotRunning_NoRoster: with neither the epoch manager's
+// epoch nor a running consensus, no epoch is known and get_all_vns is not called.
+func TestPoll_StatsFail_ConsensusNotRunning_NoRoster(t *testing.T) {
+	for _, state := range []validatornode.ConsensusState{validatornode.ConsensusInitialising, validatornode.ConsensusSyncing, validatornode.ConsensusIdle} {
+		t.Run(string(state), func(t *testing.T) {
+			captureLog(t)
+			client := healthyClient(t, selfKeyHex)
+			client.consensusStatus = &validatornode.GetConsensusStatusResponse{Epoch: 0, State: state}
+			client.epochManagerStatsErr = errors.New("get_epoch_manager_stats: timeout")
+			store := newFakeStore()
+
+			if err := New([]Endpoint{{Label: "vn[0]", Client: client}}, ootle.Esmeralda, store).Poll(context.Background()); err != nil {
+				t.Fatalf("Poll() error = %v", err)
+			}
+			if client.getAllVNsCalls != 0 {
+				t.Errorf("get_all_vns called for epoch %d, want no call", client.lastAllVNsEpoch)
+			}
+			if self, _ := store.find(selfKeyHex); self.LastSeenEpoch != nil {
+				t.Errorf("self.LastSeenEpoch = %d, want unset", *self.LastSeenEpoch)
+			}
+		})
 	}
 }
 
@@ -507,6 +681,12 @@ func TestPoll_NilCommitteeInfo_LeavesShardGroupUnset(t *testing.T) {
 	}
 	if self.ConsensusStatus == nil || *self.ConsensusStatus != "Initialising" {
 		t.Errorf("self.ConsensusStatus = %v, want Initialising", self.ConsensusStatus)
+	}
+	if self.LastSeenEpoch != nil {
+		t.Errorf("self.LastSeenEpoch = %d, want unset (no committee_info; the consensus epoch is not recorded)", *self.LastSeenEpoch)
+	}
+	if client.lastAllVNsEpoch != 5 {
+		t.Errorf("get_all_vns epoch = %d, want the epoch manager's 5", client.lastAllVNsEpoch)
 	}
 }
 

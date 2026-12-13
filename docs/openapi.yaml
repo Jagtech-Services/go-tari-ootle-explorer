@@ -374,14 +374,21 @@ components:
           type: integer
           format: int64
           minimum: 0
+          description: >-
+            The highest epoch the validator was seen in, in the indexer's
+            roster or by a validator node. It never goes down.
         shard_group_start:
           type: integer
           format: int32
           minimum: 0
+          description: >-
+            First shard of the validator's shard group in the latest epoch
+            seen.
         shard_group_end_inclusive:
           type: integer
           format: int32
           minimum: 0
+          description: Last shard of that shard group (inclusive).
         consensus_status:
           type: string
           nullable: true

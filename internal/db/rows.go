@@ -2,6 +2,7 @@ package db
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 )
@@ -35,14 +36,24 @@ type Validator struct {
 
 // UpsertValidator inserts or updates a single validator roster row, keyed on
 // public_key. Never touches consensus_status - see Validator's doc comment.
+//
+// last_seen_epoch is the highest epoch the validator was seen in (see
+// migrations/0001_init.up.sql), so it never goes down: a source that is behind the
+// other one (an indexer still syncing, a validator node a poll behind) cannot move it
+// back. The shard group is the one of the latest epoch: it is replaced only by one
+// seen in an epoch at least as late as the stored one, so the two sources cannot flip
+// it back and forth across an epoch boundary. UpsertValidatorHealth follows the same
+// rules.
 func (d *DB) UpsertValidator(ctx context.Context, v Validator) error {
 	_, err := d.Pool.Exec(ctx, `
 		INSERT INTO validators (public_key, last_seen_epoch, shard_group_start, shard_group_end_inclusive, last_checked_at)
 		VALUES ($1, $2, $3, $4, now())
 		ON CONFLICT (public_key) DO UPDATE SET
-			last_seen_epoch = EXCLUDED.last_seen_epoch,
-			shard_group_start = EXCLUDED.shard_group_start,
-			shard_group_end_inclusive = EXCLUDED.shard_group_end_inclusive,
+			last_seen_epoch = GREATEST(validators.last_seen_epoch, EXCLUDED.last_seen_epoch),
+			shard_group_start = CASE WHEN EXCLUDED.last_seen_epoch >= validators.last_seen_epoch
+				THEN EXCLUDED.shard_group_start ELSE validators.shard_group_start END,
+			shard_group_end_inclusive = CASE WHEN EXCLUDED.last_seen_epoch >= validators.last_seen_epoch
+				THEN EXCLUDED.shard_group_end_inclusive ELSE validators.shard_group_end_inclusive END,
 			last_checked_at = now()
 	`, v.PublicKey, v.LastSeenEpoch, v.ShardGroupStart, v.ShardGroupEndInclusive)
 	if err != nil {
@@ -61,10 +72,14 @@ func (d *DB) UpsertValidator(ctx context.Context, v Validator) error {
 // yet) still gives vnhealth a public_key worth recording as "recently seen", just not
 // a fresh last_seen_epoch/shard_group/consensus_status to go with it.
 //
+// The shard group is given whole, with the epoch it is for: ShardGroupStart and
+// ShardGroupEndInclusive are both nil or both set, and set only with LastSeenEpoch.
+// UpsertValidatorHealth refuses anything else (ErrIncompleteShardGroup).
+//
 // UpsertValidatorHealth's SQL (below) merges rather than overwrites: a nil field here
 // never clobbers a non-nil value already stored by EITHER source (explorer's
 // UpsertValidator or a previous vnhealth poll) - see that method's own doc comment for
-// the exact COALESCE mechanics and why EXCLUDED can't be used naively for this.
+// the exact mechanics.
 type ValidatorHealth struct {
 	PublicKey              string
 	LastSeenEpoch          *uint64
@@ -73,42 +88,54 @@ type ValidatorHealth struct {
 	ConsensusStatus        *string
 }
 
-// UpsertValidatorHealth inserts or updates a single validators row from
-// internal/vnhealth, keyed on public_key, WITHOUT letting a nil field on this
-// specific call clobber a non-nil value already stored (by internal/explorer's
-// UpsertValidator, or an earlier UpsertValidatorHealth call) for that same column.
+// ErrIncompleteShardGroup is returned by UpsertValidatorHealth for a ValidatorHealth
+// with only one end of its shard group, or a shard group without the epoch it is for.
+var ErrIncompleteShardGroup = errors.New("db: a validator's shard group needs both ends and the epoch it is for")
+
+// UpsertValidatorHealth updates a single validators row from internal/vnhealth, keyed
+// on public_key, WITHOUT letting a nil field on this specific call clobber a non-nil
+// value already stored (by internal/explorer's UpsertValidator, or an earlier
+// UpsertValidatorHealth call) for that same column. It inserts a row only for a
+// complete description: epoch, shard group start and end all known.
 //
-// The mechanics: every nullable column's UPDATE assignment is
-// `COALESCE($n, validators.column)` - referencing the QUERY PARAMETER directly, NOT
-// `EXCLUDED.column`. This distinction matters and is easy to get wrong: if the INSERT
-// VALUES clause used `COALESCE($n, 0)` (to satisfy the column's NOT NULL constraint
-// for a genuinely brand-new row - see below) and the UPDATE clause then read
-// `EXCLUDED.column`, EXCLUDED would already contain that substituted 0/default, not
-// the original NULL, so `COALESCE(EXCLUDED.column, validators.column)` would
-// incorrectly prefer the substituted default over the existing row's real value on
-// every conflict. Reading the raw parameter directly in the UPDATE clause instead
-// (Postgres allows referencing the same bind parameter multiple times in one
-// statement) preserves the true "nil means unknown, don't touch" semantics through
-// both branches.
+// The mechanics:
+//   - last_seen_epoch = GREATEST(stored, $2): it never goes down, and a nil $2 leaves
+//     it as it is (GREATEST ignores NULL).
+//   - The shard group is replaced only when $2 is known and at least the stored
+//     epoch, as in UpsertValidator; a nil shard group leaves it as it is.
+//   - consensus_status = COALESCE($5, stored).
+//   - A public_key with no row yet gets one only when $2, $3 and $4 are all known.
+//     last_seen_epoch, shard_group_start and shard_group_end_inclusive are NOT NULL
+//     (migrations/0001_init.up.sql), and a placeholder such as 0 would show as data.
+//     Otherwise nothing is written: such a validator appears once the indexer's roster
+//     or a complete poll describes it.
 //
-// The INSERT branch's `COALESCE($n, 0)` (or `NULL` for consensus_status, which IS a
-// nullable column per migrations/0001_init.up.sql) only matters for a genuinely new
-// public_key vnhealth observes before internal/explorer ever has - last_seen_epoch/
-// shard_group_start/shard_group_end_inclusive are NOT NULL on this table, so a
-// brand-new row with no known epoch/shard-group yet gets 0 as an explicit
-// "unknown, not yet observed" placeholder rather than failing the insert; a
-// subsequent poll (from either source) with real data overwrites it via the same
-// COALESCE-on-update path once it's known.
+// The update runs first; the insert only when it found no row. Should another writer
+// insert the same public_key in between, the insert yields to it (ON CONFLICT DO
+// NOTHING), and this call's values wait for the next poll.
 func (d *DB) UpsertValidatorHealth(ctx context.Context, v ValidatorHealth) error {
+	if (v.ShardGroupStart == nil) != (v.ShardGroupEndInclusive == nil) ||
+		(v.ShardGroupStart != nil && v.LastSeenEpoch == nil) {
+		return fmt.Errorf("db: upsert validator health %s: %w", v.PublicKey, ErrIncompleteShardGroup)
+	}
 	_, err := d.Pool.Exec(ctx, `
+		WITH upd AS (
+			UPDATE validators SET
+				last_seen_epoch = GREATEST(validators.last_seen_epoch, $2::bigint),
+				shard_group_start = CASE WHEN $3::integer IS NOT NULL AND $2::bigint >= validators.last_seen_epoch
+					THEN $3::integer ELSE validators.shard_group_start END,
+				shard_group_end_inclusive = CASE WHEN $4::integer IS NOT NULL AND $2::bigint >= validators.last_seen_epoch
+					THEN $4::integer ELSE validators.shard_group_end_inclusive END,
+				consensus_status = COALESCE($5::text, validators.consensus_status),
+				last_checked_at = now()
+			WHERE public_key = $1
+			RETURNING 1
+		)
 		INSERT INTO validators (public_key, last_seen_epoch, shard_group_start, shard_group_end_inclusive, consensus_status, last_checked_at)
-		VALUES ($1, COALESCE($2, 0), COALESCE($3, 0), COALESCE($4, 0), $5, now())
-		ON CONFLICT (public_key) DO UPDATE SET
-			last_seen_epoch = COALESCE($2, validators.last_seen_epoch),
-			shard_group_start = COALESCE($3, validators.shard_group_start),
-			shard_group_end_inclusive = COALESCE($4, validators.shard_group_end_inclusive),
-			consensus_status = COALESCE($5, validators.consensus_status),
-			last_checked_at = now()
+		SELECT $1, $2::bigint, $3::integer, $4::integer, $5::text, now()
+		WHERE NOT EXISTS (SELECT 1 FROM upd)
+			AND $2::bigint IS NOT NULL AND $3::integer IS NOT NULL AND $4::integer IS NOT NULL
+		ON CONFLICT (public_key) DO NOTHING
 	`, v.PublicKey, v.LastSeenEpoch, v.ShardGroupStart, v.ShardGroupEndInclusive, v.ConsensusStatus)
 	if err != nil {
 		return fmt.Errorf("db: upsert validator health %s: %w", v.PublicKey, err)

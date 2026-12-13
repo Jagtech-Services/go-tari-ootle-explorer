@@ -185,29 +185,37 @@ func TestPoll_V057Wire(t *testing.T) {
 	}
 }
 
-// TestPoll_V057Wire_UnregisteredNode: a node outside every committee answers
-// committee_info null, so its row gets no shard group; its epoch and state still
-// come from get_consensus_status.
+// TestPoll_V057Wire_UnregisteredNode: a node in no committee answers committee_info
+// null, so its own row gets no epoch and no shard group, only its consensus state;
+// get_consensus_status's epoch is not recorded. The roster is still asked for the
+// epoch manager's current epoch.
 func TestPoll_V057Wire_UnregisteredNode(t *testing.T) {
-	captureLog(t)
+	logs := captureLog(t)
 	answers := v057Answers()
 	answers["get_consensus_status"] = "get_consensus_status_no_committee.json"
 	answers["get_epoch_manager_stats"] = "get_epoch_manager_stats_unregistered.json"
-	_, url := newFakeNode(t, answers)
+	node, url := newFakeNode(t, answers)
 
 	store, err := pollWire(t, url, ootle.Esmeralda)
 	if err != nil {
 		t.Fatalf("Poll() error = %v", err)
 	}
-	self, ok := store.find(selfKeyHex)
+	self, ok := store.find(selfKeyHex) // the first upsert for the node: its own row
 	if !ok {
 		t.Fatalf("no upsert for %s", selfKeyHex)
 	}
-	if self.LastSeenEpoch == nil || *self.LastSeenEpoch != 10990 || self.ConsensusStatus == nil || *self.ConsensusStatus != "Idle" {
-		t.Errorf("self = epoch %v, status %v; want 10990, Idle", deref(self.LastSeenEpoch), deref(self.ConsensusStatus))
+	if self.LastSeenEpoch != nil || self.ShardGroupStart != nil || self.ShardGroupEndInclusive != nil {
+		t.Errorf("self = epoch %v, shard group [%v,%v]; want all unset",
+			deref(self.LastSeenEpoch), deref(self.ShardGroupStart), deref(self.ShardGroupEndInclusive))
 	}
-	if self.ShardGroupStart != nil || self.ShardGroupEndInclusive != nil {
-		t.Errorf("self shard group = [%v,%v], want unset", deref(self.ShardGroupStart), deref(self.ShardGroupEndInclusive))
+	if self.ConsensusStatus == nil || *self.ConsensusStatus != "Idle" {
+		t.Errorf("self status = %v, want Idle", deref(self.ConsensusStatus))
+	}
+	if want := "vnhealth: vn[0] (" + selfKeyHex + "): consensus \"Idle\" at epoch 10990, height 0"; !strings.Contains(logs.String(), want) {
+		t.Errorf("log = %q, want it to contain %q", logs.String(), want)
+	}
+	if got := node.paramsOf("get_all_vns"); got != `{"epoch":10990}` {
+		t.Errorf("get_all_vns params = %s, want {\"epoch\":10990} (the epoch manager's current epoch)", got)
 	}
 }
 

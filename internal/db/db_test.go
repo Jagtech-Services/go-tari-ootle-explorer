@@ -2,12 +2,14 @@ package db
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	pgquery "github.com/pganalyze/pg_query_go/v5"
 )
 
@@ -239,8 +241,9 @@ func TestUpsertValidatorHealth_MergesWithoutClobberingOtherSourcesFields(t *test
 	}
 
 	// Finally: a brand-new public_key vnhealth observes before internal/explorer
-	// ever does (e.g. a VN not yet in the indexer's roster) must insert cleanly with
-	// 0 placeholders for the NOT NULL shard/epoch columns, not fail the insert.
+	// ever does (e.g. a VN not yet in the indexer's roster), with no epoch or shard
+	// group known, gets no row at all: the NOT NULL shard/epoch columns would need
+	// placeholders, which would show as data (shard group 0-0, epoch 0).
 	const newPubKey = "c480fe3a76f03dcdce8d7c85ac7d0001ec97b667260172709b23818c8707e503"
 	onlineStatus := "Running"
 	if err := database.UpsertValidatorHealth(ctx, ValidatorHealth{
@@ -249,17 +252,216 @@ func TestUpsertValidatorHealth_MergesWithoutClobberingOtherSourcesFields(t *test
 	}); err != nil {
 		t.Fatalf("UpsertValidatorHealth() [new public_key, partial] error = %v", err)
 	}
-	var newShardStart, newShardEnd int32
-	var newLastSeenEpoch int64
-	err = database.Pool.QueryRow(ctx,
-		`SELECT last_seen_epoch, shard_group_start, shard_group_end_inclusive FROM validators WHERE public_key = $1`,
-		newPubKey,
-	).Scan(&newLastSeenEpoch, &newShardStart, &newShardEnd)
-	if err != nil {
-		t.Fatalf("query newly-inserted row: %v", err)
+	if _, ok := readValidator(t, database, newPubKey); ok {
+		t.Errorf("a partial poll of an unknown validator wrote a row, want none")
 	}
-	if newLastSeenEpoch != 0 || newShardStart != 0 || newShardEnd != 0 {
-		t.Errorf("new row = last_seen_epoch=%d shard=[%d,%d], want all 0 placeholders", newLastSeenEpoch, newShardStart, newShardEnd)
+}
+
+// validatorRow is a validators row as the tests below read it.
+type validatorRow struct {
+	epoch           int64
+	start, end      int32
+	consensusStatus *string
+}
+
+// readValidator reads publicKey's row; ok is false when there is none.
+func readValidator(t *testing.T, database *DB, publicKey string) (row validatorRow, ok bool) {
+	t.Helper()
+	err := database.Pool.QueryRow(context.Background(),
+		`SELECT last_seen_epoch, shard_group_start, shard_group_end_inclusive, consensus_status FROM validators WHERE public_key = $1`,
+		publicKey,
+	).Scan(&row.epoch, &row.start, &row.end, &row.consensusStatus)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return validatorRow{}, false
+	}
+	if err != nil {
+		t.Fatalf("read validator %s: %v", publicKey, err)
+	}
+	return row, true
+}
+
+func ptr[T any](v T) *T { return &v }
+
+func statusOf(row validatorRow) string {
+	if row.consensusStatus == nil {
+		return "<nil>"
+	}
+	return *row.consensusStatus
+}
+
+// TestUpsertValidatorHealth_NoIncompleteInsert: vnhealth adds a validator nobody has
+// described yet only with its epoch and whole shard group; anything less writes
+// nothing, without an error.
+func TestUpsertValidatorHealth_NoIncompleteInsert(t *testing.T) {
+	database := connectForReadTests(t)
+	ctx := context.Background()
+	const key = "10780fe1b4d31f8350e4b881dccd8f8210ce056050ac6dd8cca88ca16710b044"
+
+	for _, partial := range []ValidatorHealth{
+		{PublicKey: key},
+		{PublicKey: key, ConsensusStatus: ptr("Running")},
+		{PublicKey: key, LastSeenEpoch: ptr(uint64(10990))},
+		{PublicKey: key, LastSeenEpoch: ptr(uint64(10990)), ConsensusStatus: ptr("Idle")},
+	} {
+		if err := database.UpsertValidatorHealth(ctx, partial); err != nil {
+			t.Fatalf("UpsertValidatorHealth(%+v) error = %v", partial, err)
+		}
+		if row, ok := readValidator(t, database, key); ok {
+			t.Fatalf("UpsertValidatorHealth(%+v) wrote %+v, want no row", partial, row)
+		}
+	}
+
+	if err := database.UpsertValidatorHealth(ctx, ValidatorHealth{
+		PublicKey:              key,
+		LastSeenEpoch:          ptr(uint64(10990)),
+		ShardGroupStart:        ptr(uint32(1)),
+		ShardGroupEndInclusive: ptr(uint32(128)),
+		ConsensusStatus:        ptr("Running"),
+	}); err != nil {
+		t.Fatalf("UpsertValidatorHealth(complete) error = %v", err)
+	}
+	row, ok := readValidator(t, database, key)
+	if !ok || row.epoch != 10990 || row.start != 1 || row.end != 128 || statusOf(row) != "Running" {
+		t.Errorf("row = %+v (status %s), found %v; want epoch 10990, shard group 1-128, Running", row, statusOf(row), ok)
+	}
+}
+
+// TestUpsertValidatorHealth_RejectsIncompleteShardGroup: half a shard group, or one
+// without the epoch it is for, is an error and changes nothing.
+func TestUpsertValidatorHealth_RejectsIncompleteShardGroup(t *testing.T) {
+	database := connectForReadTests(t)
+	ctx := context.Background()
+	const key = "10780fe1b4d31f8350e4b881dccd8f8210ce056050ac6dd8cca88ca16710b044"
+	if err := database.UpsertValidator(ctx, Validator{PublicKey: key, LastSeenEpoch: 10, ShardGroupStart: 1, ShardGroupEndInclusive: 128}); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, bad := range []ValidatorHealth{
+		{PublicKey: key, LastSeenEpoch: ptr(uint64(11)), ShardGroupStart: ptr(uint32(129))},
+		{PublicKey: key, LastSeenEpoch: ptr(uint64(11)), ShardGroupEndInclusive: ptr(uint32(256))},
+		{PublicKey: key, ShardGroupStart: ptr(uint32(129)), ShardGroupEndInclusive: ptr(uint32(256))},
+	} {
+		bad.ConsensusStatus = ptr("Running")
+		err := database.UpsertValidatorHealth(ctx, bad)
+		if !errors.Is(err, ErrIncompleteShardGroup) {
+			t.Errorf("UpsertValidatorHealth(%+v) error = %v, want ErrIncompleteShardGroup", bad, err)
+		}
+	}
+	row, ok := readValidator(t, database, key)
+	if !ok || row.epoch != 10 || row.start != 1 || row.end != 128 || row.consensusStatus != nil {
+		t.Errorf("row = %+v (status %s), want epoch 10, shard group 1-128 and no status, unchanged", row, statusOf(row))
+	}
+}
+
+// TestUpsertValidatorHealth_EpochNeverRegresses: a poll behind the stored epoch moves
+// neither the epoch nor the shard group; it still records the consensus status, which
+// is the node's state now. A poll at the stored epoch or later moves the shard group.
+func TestUpsertValidatorHealth_EpochNeverRegresses(t *testing.T) {
+	database := connectForReadTests(t)
+	ctx := context.Background()
+	const key = "10780fe1b4d31f8350e4b881dccd8f8210ce056050ac6dd8cca88ca16710b044"
+
+	steps := []struct {
+		name       string
+		epoch      uint64
+		start, end uint32
+		status     string
+		want       validatorRow
+	}{
+		{"first", 10, 1, 128, "Running", validatorRow{epoch: 10, start: 1, end: 128}},
+		{"older epoch", 5, 129, 256, "Syncing", validatorRow{epoch: 10, start: 1, end: 128}},
+		{"same epoch", 10, 129, 256, "Running", validatorRow{epoch: 10, start: 129, end: 256}},
+		{"later epoch", 11, 1, 64, "Idle", validatorRow{epoch: 11, start: 1, end: 64}},
+	}
+	for _, step := range steps {
+		if err := database.UpsertValidatorHealth(ctx, ValidatorHealth{
+			PublicKey:              key,
+			LastSeenEpoch:          ptr(step.epoch),
+			ShardGroupStart:        ptr(step.start),
+			ShardGroupEndInclusive: ptr(step.end),
+			ConsensusStatus:        ptr(step.status),
+		}); err != nil {
+			t.Fatalf("%s: UpsertValidatorHealth() error = %v", step.name, err)
+		}
+		row, ok := readValidator(t, database, key)
+		if !ok || row.epoch != step.want.epoch || row.start != step.want.start || row.end != step.want.end || statusOf(row) != step.status {
+			t.Errorf("%s: row = epoch %d, shard group %d-%d, %s; want epoch %d, shard group %d-%d, %s",
+				step.name, row.epoch, row.start, row.end, statusOf(row), step.want.epoch, step.want.start, step.want.end, step.status)
+		}
+	}
+
+	// An epoch alone, behind the stored one, changes nothing either.
+	if err := database.UpsertValidatorHealth(ctx, ValidatorHealth{PublicKey: key, LastSeenEpoch: ptr(uint64(3))}); err != nil {
+		t.Fatal(err)
+	}
+	if row, _ := readValidator(t, database, key); row.epoch != 11 || row.start != 1 || row.end != 64 {
+		t.Errorf("after an older epoch alone: row = %+v, want epoch 11, shard group 1-64", row)
+	}
+}
+
+// TestUpsertValidator_EpochNeverRegresses: an indexer roster behind the stored epoch
+// (an indexer still syncing) moves neither the epoch nor the shard group.
+func TestUpsertValidator_EpochNeverRegresses(t *testing.T) {
+	database := connectForReadTests(t)
+	ctx := context.Background()
+	const key = "10780fe1b4d31f8350e4b881dccd8f8210ce056050ac6dd8cca88ca16710b044"
+
+	steps := []struct {
+		name string
+		in   Validator
+		want validatorRow
+	}{
+		{"first", Validator{LastSeenEpoch: 10, ShardGroupStart: 1, ShardGroupEndInclusive: 128}, validatorRow{epoch: 10, start: 1, end: 128}},
+		{"older epoch", Validator{LastSeenEpoch: 5, ShardGroupStart: 129, ShardGroupEndInclusive: 256}, validatorRow{epoch: 10, start: 1, end: 128}},
+		{"same epoch", Validator{LastSeenEpoch: 10, ShardGroupStart: 129, ShardGroupEndInclusive: 256}, validatorRow{epoch: 10, start: 129, end: 256}},
+		{"later epoch", Validator{LastSeenEpoch: 12, ShardGroupStart: 1, ShardGroupEndInclusive: 64}, validatorRow{epoch: 12, start: 1, end: 64}},
+	}
+	for _, step := range steps {
+		step.in.PublicKey = key
+		if err := database.UpsertValidator(ctx, step.in); err != nil {
+			t.Fatalf("%s: UpsertValidator() error = %v", step.name, err)
+		}
+		row, ok := readValidator(t, database, key)
+		if !ok || row.epoch != step.want.epoch || row.start != step.want.start || row.end != step.want.end {
+			t.Errorf("%s: row = %+v, want epoch %d, shard group %d-%d", step.name, row, step.want.epoch, step.want.start, step.want.end)
+		}
+	}
+}
+
+// TestUpsertValidator_OlderEpochDoesNotMoveShardGroup: across the two sources, the
+// shard group of the later epoch stays, whichever source wrote it, and the indexer's
+// roster never touches the consensus status vnhealth recorded.
+func TestUpsertValidator_OlderEpochDoesNotMoveShardGroup(t *testing.T) {
+	database := connectForReadTests(t)
+	ctx := context.Background()
+	const key = "10780fe1b4d31f8350e4b881dccd8f8210ce056050ac6dd8cca88ca16710b044"
+
+	if err := database.UpsertValidatorHealth(ctx, ValidatorHealth{
+		PublicKey:              key,
+		LastSeenEpoch:          ptr(uint64(11)),
+		ShardGroupStart:        ptr(uint32(129)),
+		ShardGroupEndInclusive: ptr(uint32(256)),
+		ConsensusStatus:        ptr("Running"),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// The indexer, an epoch behind the validator node.
+	if err := database.UpsertValidator(ctx, Validator{PublicKey: key, LastSeenEpoch: 10, ShardGroupStart: 1, ShardGroupEndInclusive: 128}); err != nil {
+		t.Fatal(err)
+	}
+	row, _ := readValidator(t, database, key)
+	if row.epoch != 11 || row.start != 129 || row.end != 256 || statusOf(row) != "Running" {
+		t.Errorf("row = epoch %d, shard group %d-%d, %s; want the validator node's epoch 11, 129-256, Running",
+			row.epoch, row.start, row.end, statusOf(row))
+	}
+	// The indexer, caught up.
+	if err := database.UpsertValidator(ctx, Validator{PublicKey: key, LastSeenEpoch: 12, ShardGroupStart: 1, ShardGroupEndInclusive: 128}); err != nil {
+		t.Fatal(err)
+	}
+	row, _ = readValidator(t, database, key)
+	if row.epoch != 12 || row.start != 1 || row.end != 128 || statusOf(row) != "Running" {
+		t.Errorf("row = epoch %d, shard group %d-%d, %s; want the indexer's epoch 12, 1-128, and the status kept",
+			row.epoch, row.start, row.end, statusOf(row))
 	}
 }
 

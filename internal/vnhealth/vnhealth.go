@@ -41,6 +41,29 @@
 // configured URL), followed by the node's public key once get_identity has answered,
 // never by their URL, which can carry credentials (see NewEndpoints).
 //
+// # Which epoch is recorded
+//
+// The node's own row takes its last_seen_epoch and its shard group as a pair, from
+// get_epoch_manager_stats's committee_info: the epoch manager's current epoch and the
+// node's committee in it (handlers.rs get_epoch_manager_stats calls
+// get_local_committee_info(current_epoch)). A node in no committee (committee_info
+// null) records no epoch and no shard group.
+//
+// get_consensus_status's epoch is the consensus pacemaker's view, not the epoch
+// manager's: it is epoch 0 (View::default(), crates/consensus/src/hotstuff/
+// pacemaker.rs) until consensus enters an epoch, and can be an epoch behind at an
+// epoch boundary. It is logged with the consensus state, never recorded.
+//
+// get_all_vns is asked for the roster of the epoch manager's current epoch, or, when
+// get_epoch_manager_stats failed, of the consensus epoch while consensus is Running,
+// and otherwise not at all: the node answers an epoch it holds no data for with an
+// internal error (handlers.rs get_all_vns).
+//
+// internal/db keeps the highest epoch seen and the shard group of the latest epoch,
+// whichever source is behind, and adds a validator to the table only once its epoch
+// and whole shard group are known (db.UpsertValidatorHealth): a roster entry the
+// indexer has not described yet, or a node in no committee, is not written.
+//
 // # Why get_committee is NOT part of this poll
 //
 // DISPATCH_BRIEF.md's method list includes get_committee as something to poll for
@@ -225,8 +248,9 @@ func checkNetwork(identity *validatornode.GetIdentityResponse, want ootle.Networ
 // check - see this package's doc comment); if that fails, or names another network,
 // the endpoint is skipped entirely for this poll. Otherwise every other method is
 // polled best-effort and merged into a single UpsertValidatorHealth call for this
-// validator's own row, plus (when an epoch is known) a best-effort last_seen_epoch
-// enrichment pass across the full roster from get_all_vns.
+// validator's own row, plus (when a roster epoch is known) a best-effort
+// last_seen_epoch enrichment pass across the full roster from get_all_vns. See this
+// package's doc comment for which epoch each comes from.
 func (h *VNHealth) pollOne(ctx context.Context, ep Endpoint) error {
 	identity, err := ep.Client.GetIdentity(ctx)
 	if err != nil {
@@ -239,51 +263,56 @@ func (h *VNHealth) pollOne(ctx context.Context, ep Endpoint) error {
 	self := identity.PublicKey.String()
 	who := ep.Label + " (" + self + ")"
 	health := db.ValidatorHealth{PublicKey: self}
-	var knownEpoch *uint64
+	// rosterEpoch is the epoch whose roster get_all_vns is asked for.
+	var rosterEpoch *uint64
 
-	if status, err := ep.Client.GetConsensusStatus(ctx); err != nil {
+	status, err := ep.Client.GetConsensusStatus(ctx)
+	if err != nil {
 		log.Printf("vnhealth: %s: get_consensus_status: %v (continuing with partial data)", who, err)
 	} else {
-		epoch := status.Epoch
 		state := string(status.State)
-		health.LastSeenEpoch = &epoch
 		health.ConsensusStatus = &state
-		knownEpoch = &epoch
+		// The consensus epoch is the pacemaker's: shown, never recorded.
+		log.Printf("vnhealth: %s: consensus %q at epoch %d, height %d", who, state, status.Epoch, status.Height)
 	}
 
 	if stats, err := ep.Client.GetEpochManagerStats(ctx); err != nil {
 		log.Printf("vnhealth: %s: get_epoch_manager_stats: %v (continuing with partial data)", who, err)
-	} else if stats.CommitteeInfo != nil {
-		// See this package's doc comment for why CommitteeInfo (not get_committee)
-		// is the real source for this validator's OWN shard_group.
-		start := stats.CommitteeInfo.ShardGroup.Start
-		end := stats.CommitteeInfo.ShardGroup.EndInclusive
-		health.ShardGroupStart = &start
-		health.ShardGroupEndInclusive = &end
-		if knownEpoch == nil {
-			epoch := stats.CommitteeInfo.Epoch
+	} else {
+		current := stats.CurrentEpoch
+		rosterEpoch = &current
+		if ci := stats.CommitteeInfo; ci != nil {
+			// See this package's doc comment for why CommitteeInfo (not get_committee)
+			// is the real source for this validator's OWN shard_group, and why its
+			// epoch, not the consensus epoch, goes with it.
+			epoch, start, end := ci.Epoch, ci.ShardGroup.Start, ci.ShardGroup.EndInclusive
 			health.LastSeenEpoch = &epoch
-			knownEpoch = &epoch
+			health.ShardGroupStart = &start
+			health.ShardGroupEndInclusive = &end
 		}
+	}
+	if rosterEpoch == nil && status != nil && status.State.IsRunning() {
+		epoch := status.Epoch
+		rosterEpoch = &epoch
 	}
 
 	if err := h.store.UpsertValidatorHealth(ctx, health); err != nil {
 		return fmt.Errorf("upsert validator health for %s: %w", self, err)
 	}
 
-	// Best-effort: enrich the FULL roster's last_seen_epoch from get_all_vns, when an
-	// epoch is known from one of the calls above. A failure here doesn't fail the
-	// whole poll - this validator's own row (above) is the one piece of data this
+	// Best-effort: enrich the FULL roster's last_seen_epoch from get_all_vns, when a
+	// roster epoch is known from one of the calls above. A failure here doesn't fail
+	// the whole poll - this validator's own row (above) is the one piece of data this
 	// endpoint is authoritative for; the rest of the roster is supplementary.
-	if knownEpoch != nil {
-		if vns, err := ep.Client.GetAllVNs(ctx, *knownEpoch); err != nil {
+	if rosterEpoch != nil {
+		if vns, err := ep.Client.GetAllVNs(ctx, *rosterEpoch); err != nil {
 			log.Printf("vnhealth: %s: get_all_vns: %v", who, err)
 		} else {
-			epoch := *knownEpoch
+			epoch := *rosterEpoch
 			for _, vn := range vns.VNs {
 				key := vn.PublicKey.String()
-				if key == self {
-					continue // already fully upserted above
+				if key == self && health.LastSeenEpoch != nil {
+					continue // its own row above already has this epoch, with its shard group
 				}
 				if err := h.store.UpsertValidatorHealth(ctx, db.ValidatorHealth{
 					PublicKey:     key,
