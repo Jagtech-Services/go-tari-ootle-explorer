@@ -1,6 +1,7 @@
-# Multi-network fixture used by config_test.go. Deliberately has two networks whose
-# fields differ in every position, so a test resolving "esmeralda" fails obviously if it
-# accidentally picks up "localnet"'s values (or vice versa).
+# Multi-network fixture used by config_test.go. Deliberately has networks whose fields
+# differ in every position, so a test resolving "esmeralda" fails obviously if it
+# accidentally picks up "localnet"'s values (or vice versa). "testnet" is not an Ootle
+# network name, so its table names its Ootle network with ootle_network.
 
 active_network = "esmeralda"
 postgres_dsn = "postgres://file-user:file-pass@file-host:5432/file_db?sslmode=disable"
@@ -17,3 +18,10 @@ indexer_rest_base_url = "http://127.0.0.1:18300"
 validator_jsonrpc_urls = ["http://127.0.0.1:18200/json_rpc"]
 l1_base_node_grpc_hosts = ["127.0.0.1:18142"]
 metadata_server_url = "http://127.0.0.1:18500/community-templates"
+
+[networks.testnet]
+indexer_rest_base_url = "https://testnet.indexer.example:18300"
+validator_jsonrpc_urls = ["https://testnet.vn1.example:18200/json_rpc"]
+l1_base_node_grpc_hosts = ["testnet.basenode1.example:18142"]
+metadata_server_url = "https://testnet.metadata.example/community-templates"
+ootle_network = "igor"

@@ -99,7 +99,16 @@ answer is worse than none. These follow go-tari-grpc-lib's own rules for its Oot
   Follow `go-tari-explorer/internal/config`'s pattern (flag > env var > default) and
   `tari-cli`'s `tari.config.toml` network-table shape (`[networks.<name>]`) as prior art for
   the multi-network config shape — a TOML file with per-network sections beats one flat env
-  var per field once more than one network is configured.
+  var per field once more than one network is configured. Each network also has the Ootle
+  network its sources must serve (`-ootle-network`, `TARI_OOTLE_EXPLORER_OOTLE_NETWORK` or
+  `ootle_network`, else the network's own name when it is an Ootle network name):
+  `Config.ResolveOotleNetwork`, which fails rather than guess.
+- `internal/netcheck` — checks that the indexer serves that Ootle network (go-tari-grpc-lib's
+  `VerifyNetwork`) before anything it says is written, and again every few ticks while
+  following; retries only failures that can pass by themselves; logs the indexer's version,
+  and warns when it is not the release the library reads, without calling that a check.
+- `internal/libfixture` — test helper: a package's `testdata/v057` copies of go-tari-grpc-lib's
+  fixtures must match the pinned library byte for byte.
 - `internal/indexerclient` — REST client for the `tari_indexer` API surface above. Model on
   `go-tari-explorer/internal/nodeclient`'s multi-host-with-failover pattern if multiple indexer
   instances are ever configured, but v1 can be single-endpoint per network.

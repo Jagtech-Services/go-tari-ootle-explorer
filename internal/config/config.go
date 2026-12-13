@@ -15,6 +15,12 @@
 // Resolution order for every field is CLI flag > env var > config file > default,
 // following go-tari-explorer's internal/config env-var-with-sane-default pattern
 // (TARI_EXPLORER_* there, TARI_OOTLE_EXPLORER_* here).
+//
+// Each network also has an Ootle network (go-tari-grpc-lib's ootle.Network): the
+// network its indexer and validator nodes must serve, and whose network byte its L1
+// base nodes must report, before anything they say is written.
+// Config.ResolveOotleNetwork resolves it, from the same sources in the same order,
+// falling back to the active network's own name.
 package config
 
 import (
@@ -23,6 +29,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/Jagtech-Services/go-tari-grpc-lib/v3/ootle"
 	"github.com/pelletier/go-toml/v2"
 )
 
@@ -70,11 +77,12 @@ const (
 	envValidatorJSONRPCURLs = "TARI_OOTLE_EXPLORER_VALIDATOR_JSONRPC_URLS"
 	envL1BaseNodeGRPCHosts  = "TARI_OOTLE_EXPLORER_L1_BASE_NODE_GRPC_HOSTS"
 	envMetadataServerURL    = "TARI_OOTLE_EXPLORER_METADATA_SERVER_URL"
+	envOotleNetwork         = "TARI_OOTLE_EXPLORER_OOTLE_NETWORK"
 )
 
 // NetworkConfig is the set of fields a single network needs: where to reach that
 // network's tari_indexer REST API, its tari_validator_node JSON-RPC endpoint(s), and
-// its L1 base-node GRPC host(s).
+// its L1 base-node GRPC host(s), and the Ootle network they serve.
 type NetworkConfig struct {
 	IndexerRESTBaseURL   string   `toml:"indexer_rest_base_url"`
 	ValidatorJSONRPCURLs []string `toml:"validator_jsonrpc_urls"`
@@ -93,6 +101,14 @@ type NetworkConfig struct {
 	// cmd/registry (the only consumer of this field) fails loudly at startup
 	// rather than silently defaulting to a real public endpoint.
 	MetadataServerURL string `toml:"metadata_server_url"`
+
+	// OotleNetwork is the Ootle network this network's sources must serve, as
+	// configured (-ootle-network, TARI_OOTLE_EXPLORER_OOTLE_NETWORK or this table's
+	// ootle_network key): a name ootle.ParseNetwork accepts, or empty to use the
+	// network's own name. Read it through Config.ResolveOotleNetwork, which checks it.
+	// It is needed only when the network's name is not an Ootle network name, such as
+	// a table called "testnet" or "devnet".
+	OotleNetwork string `toml:"ootle_network"`
 }
 
 // Config is the fully-resolved, ready-to-use configuration: the active network's
@@ -120,6 +136,7 @@ type Flags struct {
 	ValidatorJSONRPCURLs string
 	L1BaseNodeGRPCHosts  string
 	MetadataServerURL    string
+	OotleNetwork         string
 }
 
 // fileConfig is the raw shape decoded from a TOML config file, modeled on tari-cli's
@@ -194,7 +211,10 @@ func Load(flags Flags) (*Config, error) {
 	validatorURLs := firstNonEmptyList(parseList(flags.ValidatorJSONRPCURLs), parseList(os.Getenv(envValidatorJSONRPCURLs)), base.ValidatorJSONRPCURLs)
 	l1Hosts := firstNonEmptyList(parseList(flags.L1BaseNodeGRPCHosts), parseList(os.Getenv(envL1BaseNodeGRPCHosts)), base.L1BaseNodeGRPCHosts)
 	metadataServerURL := firstNonEmpty(flags.MetadataServerURL, os.Getenv(envMetadataServerURL), base.MetadataServerURL)
+	ootleNetwork := firstNonEmpty(flags.OotleNetwork, os.Getenv(envOotleNetwork), base.OotleNetwork)
 
+	// Every NetworkConfig field must be copied here: a field left out is silently
+	// dropped from the file (TestLoad_OotleNetworkKeptThroughRebuild checks them all).
 	return &Config{
 		ActiveNetwork:  activeNetwork,
 		PostgresDSN:    postgresDSN,
@@ -204,8 +224,81 @@ func Load(flags Flags) (*Config, error) {
 			ValidatorJSONRPCURLs: validatorURLs,
 			L1BaseNodeGRPCHosts:  l1Hosts,
 			MetadataServerURL:    metadataServerURL,
+			OotleNetwork:         ootleNetwork,
 		},
 	}, nil
+}
+
+// ResolveOotleNetwork returns the Ootle network the active network's sources must
+// serve: the configured Ootle network (the -ootle-network flag, else
+// TARI_OOTLE_EXPLORER_OOTLE_NETWORK, else the network table's ootle_network key), else
+// the active network's own name. Either is parsed as upstream Network::from_str does
+// (crates/ootle_network/src/lib.rs:85-101 at tari-ootle v0.57.0): mainnet, stagenet,
+// nextnet, localnet, igor or esmeralda (or esme), in any letter case.
+//
+// It fails closed. A network whose name is not an Ootle network name (say "testnet")
+// needs the setting: nothing else stands in for it, cmd/burnclaim's -confirmation-lag
+// included. A setting that is not a network name is an error, and so is one that
+// contradicts a network name that is itself an Ootle network (a table called
+// "esmeralda" whose setting says "igor"), so that data is never filed under the wrong
+// network's name. Errors name the settings, never a URL, and quote a configured value
+// only when it reads as a plain name.
+func (c *Config) ResolveOotleNetwork() (ootle.Network, error) {
+	fromName, nameErr := ootle.ParseNetwork(c.ActiveNetwork)
+	setting := c.Network.OotleNetwork
+	if setting == "" {
+		if nameErr != nil {
+			return 0, fmt.Errorf(
+				"config: network %s is not an Ootle network name and no Ootle network is set: set "+
+					"-ootle-network, %s or ootle_network in the network's table to one of %s",
+				quoteName(c.ActiveNetwork), envOotleNetwork, ootleNetworkNames())
+		}
+		return fromName, nil
+	}
+	set, err := ootle.ParseNetwork(setting)
+	if err != nil {
+		return 0, fmt.Errorf(
+			"config: the Ootle network setting %s (-ootle-network, %s or ootle_network) is not "+
+				"one of %s",
+			quoteName(setting), envOotleNetwork, ootleNetworkNames())
+	}
+	if nameErr == nil && set != fromName {
+		return 0, fmt.Errorf(
+			"config: network %s is the Ootle network %s, but the Ootle network setting "+
+				"(-ootle-network, %s or ootle_network) says %s",
+			quoteName(c.ActiveNetwork), fromName, envOotleNetwork, set)
+	}
+	return set, nil
+}
+
+// ootleNetworkNames lists the Ootle network names, ordered by network byte.
+func ootleNetworkNames() string {
+	networks := ootle.Networks()
+	names := make([]string, 0, len(networks))
+	for _, n := range networks {
+		names = append(names, n.String())
+	}
+	return strings.Join(names, ", ")
+}
+
+// quoteName quotes s for an error when it reads as a plain name (at most 64 ASCII
+// letters, digits, '-', '_' or '.'), and otherwise only says it is not one: a value
+// pasted into the wrong setting, a URL with its password say, must not reach a log.
+func quoteName(s string) string {
+	if s == "" {
+		return `""`
+	}
+	if len(s) > 64 {
+		return "(a value that is not a plain name)"
+	}
+	for _, r := range s {
+		switch {
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9', r == '-', r == '_', r == '.':
+		default:
+			return "(a value that is not a plain name)"
+		}
+	}
+	return `"` + s + `"`
 }
 
 // firstNonEmpty returns the first non-empty string in vals, or "" if all are empty.
