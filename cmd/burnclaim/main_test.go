@@ -2,6 +2,7 @@ package main
 
 import (
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -113,5 +114,28 @@ func TestProofWarning(t *testing.T) {
 	}
 	if got := proofWarning(notVerifying, true); !strings.Contains(got, "on its word alone") {
 		t.Errorf("proofWarning(not verifying, accepting) = %q", got)
+	}
+}
+
+func TestL1CheckLine(t *testing.T) {
+	wrong := fmt.Errorf("%w: h1 reports igor (0x24), and burnclaim runs on esmeralda (0x26)", burnclaim.ErrWrongNetwork)
+	line, fatal := l1CheckLine(1, 2, ootle.Esmeralda, wrong)
+	if !fatal || line != wrong.Error() {
+		t.Errorf("wrong network: %q, fatal %v; want the error, fatal", line, fatal)
+	}
+
+	line, fatal = l1CheckLine(1, 2, ootle.Esmeralda, errors.New("h0: network check: connection refused"))
+	if fatal {
+		t.Error("an unreachable host stopped burnclaim")
+	}
+	for _, want := range []string{"1 of 2 L1 host(s) confirmed on network esmeralda", "asked again before their first use", "connection refused"} {
+		if !strings.Contains(line, want) {
+			t.Errorf("unreachable host: %q does not contain %q", line, want)
+		}
+	}
+
+	line, fatal = l1CheckLine(2, 2, ootle.Esmeralda, nil)
+	if fatal || line != "burnclaim: 2 L1 host(s) confirmed on network esmeralda" {
+		t.Errorf("all confirmed: %q, fatal %v", line, fatal)
 	}
 }

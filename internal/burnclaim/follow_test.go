@@ -252,3 +252,34 @@ func TestFollow_KeepsGoingOnRetryableGateFailures(t *testing.T) {
 		t.Errorf("looked up %v while the gate failed", idx.calls)
 	}
 }
+
+// TestFollow_StopsOnAnL1HostOfAnotherNetwork: an L1 host of another network ends
+// Follow, while any other L1 failure is logged and retried.
+func TestFollow_StopsOnAnL1HostOfAnotherNetwork(t *testing.T) {
+	tr, store, idx := overdueTracker(nil)
+	tr.L1.(*fakeL1Client).tipErr = fmt.Errorf("%w: h0 reports igor (0x24)", ErrWrongNetwork)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	err := tr.Follow(ctx, time.Millisecond, 100000)
+	if !errors.Is(err, ErrWrongNetwork) {
+		t.Fatalf("Follow returned %v, want ErrWrongNetwork", err)
+	}
+	if ctx.Err() != nil {
+		t.Fatal("Follow ran until the context ended instead of stopping")
+	}
+	if len(idx.calls) != 0 || store.stuck["overdue"] {
+		t.Errorf("lookups %v, stuck %v; want nothing checked", idx.calls, store.stuck)
+	}
+}
+
+func TestFollow_RetriesOtherL1Failures(t *testing.T) {
+	tr, _, _ := overdueTracker(nil)
+	tr.L1.(*fakeL1Client).tipErr = errors.New("all 1 L1 host(s) failed: h0: connection refused")
+
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	if err := tr.Follow(ctx, 5*time.Millisecond, 100000); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("Follow returned %v, want it to run until the context ended", err)
+	}
+}

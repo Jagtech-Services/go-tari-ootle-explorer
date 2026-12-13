@@ -2,14 +2,30 @@ package burnclaim
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"sync"
+	"time"
 
+	"github.com/Jagtech-Services/go-tari-grpc-lib/v3/ootle"
 	"github.com/Jagtech-Services/go-tari-grpc-lib/v3/tari_generated"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
 )
+
+// ErrWrongNetwork marks an L1 base node that reports another network than the one
+// burnclaim runs on. Once a GRPCClient has seen one, it fails every call with it: a
+// host of another network in the configuration is a configuration error, and that
+// host's blocks must never be recorded as this network's burns.
+var ErrWrongNetwork = errors.New("burnclaim: L1 base node on another network")
+
+// NetworkRecheckAfter is how long a host's network check holds. After it, the host
+// is asked again before its next use, so a base node of another network that takes
+// over a configured address is found out.
+const NetworkRecheckAfter = 10 * time.Minute
 
 // GRPCClient talks to one or more L1 (Minotari base-node) GRPC endpoints
 // (config.NetworkConfig.L1BaseNodeGRPCHosts), with the SAME multi-host,
@@ -40,20 +56,39 @@ import (
 // burn" math) and GetBlockByHeight (the burn-scanner's block source). Live-verified
 // against a real public L1 GRPC endpoint - see this package's doc comment and the
 // dispatch report for the exact command/output.
+//
+// # Network check
+//
+// A host is used only after its GetVersion answer names the client's network, the
+// check upstream's tari_indexer makes of its own base node
+// (applications/tari_indexer/src/base_layer.rs, tari-ootle v0.57.0). The L1 network
+// byte (BaseNodeGetVersionResponse.network, Tari v6.3.0) and the Ootle network byte
+// are the same values (crates/ootle_network/src/lib.rs: "The variants and assigned
+// byte needs to match the L1 network enum"), so an ootle.Network names both. A host
+// whose check fails (unreachable, GetVersion not allowed) is skipped like a failed
+// call and asked again next time; a host of another network fails the call, and
+// every later one, with ErrWrongNetwork. Each check holds for NetworkRecheckAfter.
+// GetVersion is in a base node's default grpc_server_allow_methods and in its
+// second-layer method set.
 type GRPCClient struct {
-	mu      sync.Mutex
-	hosts   []string
-	conns   []*grpc.ClientConn // lazily dialed, index-aligned with hosts
-	current int                // index into hosts/conns to try first on the next call
-	opts    []grpc.DialOption  // extra dial options applied to every dial, appended after the default transport credentials
+	mu        sync.Mutex
+	hosts     []string
+	conns     []*grpc.ClientConn // lazily dialed, index-aligned with hosts
+	current   int                // index into hosts/conns to try first on the next call
+	opts      []grpc.DialOption  // extra dial options applied to every dial, appended after the default transport credentials
+	network   ootle.Network      // the network every host must report
+	checkedAt []time.Time        // when each host last reported network; zero: never
+	wrong     error              // the first ErrWrongNetwork seen; every later call fails with it
+	now       func() time.Time   // nil: time.Now; tests replace it
 }
 
 // NewGRPCClient constructs a GRPCClient for the given list of "host:port" L1
 // base-node GRPC targets (config.NetworkConfig.L1BaseNodeGRPCHosts - never a
 // hardcoded default beyond this package's local-dev fallback, per AGENTS.md's
-// standing rule). Connections are dialed lazily (on first use per host), so
-// constructing a GRPCClient never blocks or fails even if a host is currently
-// unreachable.
+// standing rule), every one of which must be a base node of network (see the
+// GRPCClient doc's "Network check"). Connections are dialed lazily (on first use
+// per host), so constructing a GRPCClient never blocks or fails even if a host is
+// currently unreachable; CheckNetwork asks every host up front.
 //
 // opts is an optional set of extra grpc.DialOption values appended to every dial,
 // after the default insecure transport credentials - production callers reaching a
@@ -62,15 +97,116 @@ type GRPCClient struct {
 // pass grpc.WithTransportCredentials(credentials.NewTLS(...)) here to override the
 // default, since a plaintext dial to a TLS-only host fails. Tests use this same seam
 // to point a real GRPCClient at an in-process bufconn-backed fake server.
-func NewGRPCClient(hosts []string, opts ...grpc.DialOption) (*GRPCClient, error) {
+func NewGRPCClient(hosts []string, network ootle.Network, opts ...grpc.DialOption) (*GRPCClient, error) {
 	if len(hosts) == 0 {
 		return nil, fmt.Errorf("burnclaim: at least one L1 base-node GRPC host is required")
 	}
+	if !network.Valid() {
+		return nil, fmt.Errorf("burnclaim: L1 client: %s is not a known network", network)
+	}
 	return &GRPCClient{
-		hosts: hosts,
-		conns: make([]*grpc.ClientConn, len(hosts)),
-		opts:  opts,
+		hosts:     hosts,
+		conns:     make([]*grpc.ClientConn, len(hosts)),
+		opts:      opts,
+		network:   network,
+		checkedAt: make([]time.Time, len(hosts)),
 	}, nil
+}
+
+// CheckNetwork asks every configured host whose check is not current for its
+// network, and returns how many hosts are confirmed on the client's network. A host
+// of another network ends it with an ErrWrongNetwork error, and fails every later
+// call. A host it could not ask is reported in the returned error (one entry per
+// host) but does not stop it: that host is asked again before its first use, and is
+// not used until it answers with the right network.
+func (c *GRPCClient) CheckNetwork(ctx context.Context) (int, error) {
+	confirmed := 0
+	var errs []error
+	for idx := range c.hosts {
+		conn, err := c.connAt(idx)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("%s: dial: %w", c.hosts[idx], err))
+			continue
+		}
+		if err := c.checkHost(ctx, idx, tari_generated.NewBaseNodeClient(conn)); err != nil {
+			if errors.Is(err, ErrWrongNetwork) {
+				return confirmed, err
+			}
+			errs = append(errs, err)
+			continue
+		}
+		confirmed++
+	}
+	return confirmed, errors.Join(errs...)
+}
+
+// checkHost returns nil when host idx has reported the client's network within
+// NetworkRecheckAfter, asking it again otherwise. Once any host has reported another
+// network, it returns that ErrWrongNetwork error for every host without asking. Its
+// errors name the host.
+func (c *GRPCClient) checkHost(ctx context.Context, idx int, client tari_generated.BaseNodeClient) error {
+	c.mu.Lock()
+	if c.wrong != nil {
+		err := c.wrong
+		c.mu.Unlock()
+		return err
+	}
+	now := c.clock()
+	last := c.checkedAt[idx]
+	c.mu.Unlock()
+	if !last.IsZero() && now.Sub(last) < NetworkRecheckAfter {
+		return nil
+	}
+
+	resp, err := client.GetVersion(ctx, &tari_generated.Empty{})
+	if err != nil {
+		if status.Code(err) == codes.PermissionDenied {
+			return fmt.Errorf("%s: network check: the base node does not allow GetVersion, which "+
+				"burnclaim needs to check its network (grpc_server_allow_methods has it by default): %w",
+				c.hosts[idx], err)
+		}
+		return fmt.Errorf("%s: network check: %w", c.hosts[idx], err)
+	}
+	if got := resp.GetNetwork(); got != uint32(c.network.Byte()) {
+		wrong := fmt.Errorf("%w: %s reports %s, and burnclaim runs on %s",
+			ErrWrongNetwork, c.hosts[idx], describeNetworkValue(got), describeNetwork(c.network))
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		if c.wrong == nil {
+			c.wrong = wrong
+		}
+		return c.wrong
+	}
+
+	c.mu.Lock()
+	c.checkedAt[idx] = now
+	c.mu.Unlock()
+	return nil
+}
+
+func (c *GRPCClient) clock() time.Time {
+	if c.now != nil {
+		return c.now()
+	}
+	return time.Now()
+}
+
+// describeNetwork names n with its network byte, e.g. "esmeralda (0x26)".
+func describeNetwork(n ootle.Network) string {
+	return fmt.Sprintf("%s (0x%02x)", n, n.Byte())
+}
+
+// describeNetworkValue names a BaseNodeGetVersionResponse.network value, which need
+// not be a known network byte.
+func describeNetworkValue(v uint32) string {
+	if v > 0xff {
+		return fmt.Sprintf("network value %d", v)
+	}
+	n, err := ootle.NetworkFromByte(byte(v))
+	if err != nil {
+		return fmt.Sprintf("unknown network byte 0x%02x", v)
+	}
+	return describeNetwork(n)
 }
 
 // Close tears down every dialed connection. Safe to call even if some hosts were
@@ -123,7 +259,9 @@ func (c *GRPCClient) startIndex() int {
 // current failover cursor and wrapping around, until one succeeds or every host has
 // been tried - identical strategy to go-tari-explorer/internal/nodeclient's own
 // withFailover (see this file's package doc comment for why it's reimplemented here
-// rather than imported).
+// rather than imported). A host is used only once its network check passes (see
+// checkHost); a host of another network fails the call with ErrWrongNetwork rather
+// than failing over, so the configuration error is not hidden by a working host.
 func withFailover[T any](c *GRPCClient, ctx context.Context, fn func(ctx context.Context, client tari_generated.BaseNodeClient) (T, error)) (T, error) {
 	var zero T
 	start := c.startIndex()
@@ -136,7 +274,16 @@ func withFailover[T any](c *GRPCClient, ctx context.Context, fn func(ctx context
 			c.nextIndex(idx)
 			continue
 		}
-		result, err := fn(ctx, tari_generated.NewBaseNodeClient(conn))
+		client := tari_generated.NewBaseNodeClient(conn)
+		if err := c.checkHost(ctx, idx, client); err != nil {
+			if errors.Is(err, ErrWrongNetwork) {
+				return zero, err
+			}
+			errs = append(errs, err)
+			c.nextIndex(idx)
+			continue
+		}
+		result, err := fn(ctx, client)
 		if err != nil {
 			errs = append(errs, fmt.Errorf("%s: %w", c.hosts[idx], err))
 			c.nextIndex(idx)

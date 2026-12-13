@@ -140,11 +140,21 @@ func main() {
 	if *l1TLS {
 		dialOpts = append(dialOpts, grpc.WithTransportCredentials(credentials.NewTLS(nil)))
 	}
-	l1, err := burnclaim.NewGRPCClient(cfg.Network.L1BaseNodeGRPCHosts, dialOpts...)
+	l1, err := burnclaim.NewGRPCClient(cfg.Network.L1BaseNodeGRPCHosts, ootleNet, dialOpts...)
 	if err != nil {
 		log.Fatalf("burnclaim: %v", err)
 	}
 	defer func() { _ = l1.Close() }()
+	confirmed, err := l1.CheckNetwork(ctx)
+	if ctx.Err() != nil {
+		log.Printf("burnclaim: shutting down")
+		return
+	}
+	if line, fatal := l1CheckLine(confirmed, len(cfg.Network.L1BaseNodeGRPCHosts), ootleNet, err); fatal {
+		log.Fatal(line)
+	} else {
+		log.Print(line)
+	}
 
 	var store burnclaim.Store
 	if *dryRun {
@@ -178,6 +188,21 @@ func main() {
 			log.Fatalf("burnclaim: follow stopped: %v", err)
 		}
 		log.Printf("burnclaim: shutting down")
+	}
+}
+
+// l1CheckLine describes the result of GRPCClient.CheckNetwork over hosts L1 hosts,
+// and reports whether it must stop burnclaim: a host of another network does; a host
+// that could not be asked does not, since the client asks it again before using it.
+func l1CheckLine(confirmed, hosts int, network ootle.Network, err error) (string, bool) {
+	switch {
+	case errors.Is(err, burnclaim.ErrWrongNetwork):
+		return err.Error(), true
+	case err != nil:
+		return fmt.Sprintf("burnclaim: %d of %d L1 host(s) confirmed on network %s; the others "+
+			"are asked again before their first use: %v", confirmed, hosts, network, err), false
+	default:
+		return fmt.Sprintf("burnclaim: %d L1 host(s) confirmed on network %s", confirmed, network), false
 	}
 }
 

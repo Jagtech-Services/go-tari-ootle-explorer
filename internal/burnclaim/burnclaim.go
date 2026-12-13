@@ -7,6 +7,9 @@
 //     a burn, per claim-burn.mdx and aggregate_body_chain_validator.rs's
 //     check_total_burned/validate_burn_commitment_not_in_db, both read directly
 //     during this dispatch), recording each as a new 'pending' burn_claims row.
+//     GRPCClient uses an L1 host only once its GetVersion answer names the network
+//     burnclaim runs on, and fails every call with ErrWrongNetwork once a host names
+//     another; Follow stops on it.
 //   - L2 side (Tracker.CheckClaims): for every pending burn, and every stuck one from
 //     time to time, asks the indexer through go-tari-grpc-lib's ootle/indexer client
 //     (GET /substates/tombstone_<commitment>) whether the burn's claim tombstone
@@ -95,7 +98,8 @@ const IndexerTimeout = 15 * time.Second
 const StuckRecheckEvery = 10
 
 // L1Client is the subset of *GRPCClient's methods Tracker needs. *GRPCClient
-// satisfies this interface as-is; tests supply a fake.
+// satisfies this interface as-is; tests supply a fake. An error wrapping
+// ErrWrongNetwork stops Follow.
 type L1Client interface {
 	GetTipInfo(ctx context.Context) (*tari_generated.TipInfoResponse, error)
 	GetBlockByHeight(ctx context.Context, heights []uint64) ([]*tari_generated.Block, error)
@@ -277,6 +281,9 @@ func (t *Tracker) Follow(ctx context.Context, pollInterval time.Duration, startH
 		var stop *stopError
 		if errors.As(err, &stop) {
 			return stop.err
+		}
+		if errors.Is(err, ErrWrongNetwork) {
+			return err // a configuration error: retrying cannot fix it
 		}
 		if err != nil {
 			log.Printf("%v (next tick in %s)", err, pollInterval)

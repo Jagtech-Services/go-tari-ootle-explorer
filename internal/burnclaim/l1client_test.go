@@ -2,14 +2,26 @@ package burnclaim
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"net"
+	"strings"
+	"sync"
 	"testing"
+	"time"
 
+	"github.com/Jagtech-Services/go-tari-grpc-lib/v3/ootle"
 	"github.com/Jagtech-Services/go-tari-grpc-lib/v3/tari_generated"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
 	"google.golang.org/grpc/test/bufconn"
 )
+
+// testL1Network is the network the clients under test expect, and the one the fake
+// base nodes report unless a test says otherwise.
+const testL1Network = ootle.Esmeralda
 
 // fakeBaseNodeServer is a real in-process GRPC BaseNode server (bufconn), so these
 // tests exercise the actual wire calls through a real *GRPCClient (dial/
@@ -22,10 +34,58 @@ type fakeBaseNodeServer struct {
 
 	tip    *tari_generated.TipInfoResponse
 	blocks map[uint64]*tari_generated.Block // keyed by height
-	fail   bool
+	fail   bool                             // GetTipInfo and GetBlocks fail; GetVersion still answers
+
+	mu         sync.Mutex
+	network    *uint32 // GetVersion's network value; nil: testL1Network's byte
+	versionErr error   // GetVersion fails with it when set
+	calls      map[string]int
+}
+
+func (f *fakeBaseNodeServer) count(method string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.calls == nil {
+		f.calls = map[string]int{}
+	}
+	f.calls[method]++
+}
+
+// called returns how many times method was served.
+func (f *fakeBaseNodeServer) called(method string) int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.calls[method]
+}
+
+func (f *fakeBaseNodeServer) reportNetwork(v uint32) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.network = &v
+}
+
+func (f *fakeBaseNodeServer) failVersion(err error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.versionErr = err
+}
+
+func (f *fakeBaseNodeServer) GetVersion(_ context.Context, _ *tari_generated.Empty) (*tari_generated.BaseNodeGetVersionResponse, error) {
+	f.count("GetVersion")
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.versionErr != nil {
+		return nil, f.versionErr
+	}
+	network := uint32(testL1Network.Byte())
+	if f.network != nil {
+		network = *f.network
+	}
+	return &tari_generated.BaseNodeGetVersionResponse{Version: "6.3.0", Network: network}, nil
 }
 
 func (f *fakeBaseNodeServer) GetTipInfo(_ context.Context, _ *tari_generated.Empty) (*tari_generated.TipInfoResponse, error) {
+	f.count("GetTipInfo")
 	if f.fail {
 		return nil, context.DeadlineExceeded
 	}
@@ -36,6 +96,7 @@ func (f *fakeBaseNodeServer) GetTipInfo(_ context.Context, _ *tari_generated.Emp
 }
 
 func (f *fakeBaseNodeServer) GetBlocks(req *tari_generated.GetBlocksRequest, stream tari_generated.BaseNode_GetBlocksServer) error {
+	f.count("GetBlocks")
 	if f.fail {
 		return context.DeadlineExceeded
 	}
@@ -49,31 +110,42 @@ func (f *fakeBaseNodeServer) GetBlocks(req *tari_generated.GetBlocksRequest, str
 	return nil
 }
 
-// startFakeServer boots fake on a bufconn listener and returns a real *GRPCClient
-// dialed against it (via NewGRPCClient's opts... seam), plus a cleanup func.
-func startFakeServer(t *testing.T, fake *fakeBaseNodeServer) (*GRPCClient, func()) {
+// startFakeServers boots each fake on its own bufconn listener and returns a real
+// *GRPCClient expecting testL1Network, whose hosts are "passthrough:///h<i>" in the
+// fakes' order (via NewGRPCClient's opts... seam). Everything is torn down when the
+// test ends.
+func startFakeServers(t *testing.T, fakes ...*fakeBaseNodeServer) *GRPCClient {
 	t.Helper()
 
-	lis := bufconn.Listen(1024 * 1024)
-	grpcServer := grpc.NewServer()
-	tari_generated.RegisterBaseNodeServer(grpcServer, fake)
-	go func() { _ = grpcServer.Serve(lis) }()
-
-	dialer := grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) {
+	listeners := map[string]*bufconn.Listener{}
+	hosts := make([]string, len(fakes))
+	for i, fake := range fakes {
+		name := fmt.Sprintf("h%d", i)
+		lis := bufconn.Listen(1024 * 1024)
+		server := grpc.NewServer()
+		tari_generated.RegisterBaseNodeServer(server, fake)
+		go func() { _ = server.Serve(lis) }()
+		t.Cleanup(func() {
+			server.Stop()
+			_ = lis.Close()
+		})
+		listeners[name] = lis
+		hosts[i] = "passthrough:///" + name
+	}
+	dialer := grpc.WithContextDialer(func(ctx context.Context, addr string) (net.Conn, error) {
+		lis, ok := listeners[addr]
+		if !ok {
+			return nil, fmt.Errorf("no fake base node %q", addr)
+		}
 		return lis.DialContext(ctx)
 	})
 
-	client, err := NewGRPCClient([]string{"passthrough:///bufnet"}, dialer, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	client, err := NewGRPCClient(hosts, testL1Network, dialer, grpc.WithTransportCredentials(insecure.NewCredentials()))
 	if err != nil {
 		t.Fatalf("NewGRPCClient: %v", err)
 	}
-
-	cleanup := func() {
-		_ = client.Close()
-		grpcServer.Stop()
-		_ = lis.Close()
-	}
-	return client, cleanup
+	t.Cleanup(func() { _ = client.Close() })
+	return client
 }
 
 func TestGetTipInfo(t *testing.T) {
@@ -82,8 +154,7 @@ func TestGetTipInfo(t *testing.T) {
 			Metadata: &tari_generated.MetaData{BestBlockHeight: 12345},
 		},
 	}
-	client, cleanup := startFakeServer(t, fake)
-	defer cleanup()
+	client := startFakeServers(t, fake)
 
 	got, err := client.GetTipInfo(context.Background())
 	if err != nil {
@@ -102,8 +173,7 @@ func TestGetBlockByHeight_DrainsStream(t *testing.T) {
 			12: {Header: &tari_generated.BlockHeader{Height: 12}},
 		},
 	}
-	client, cleanup := startFakeServer(t, fake)
-	defer cleanup()
+	client := startFakeServers(t, fake)
 
 	got, err := client.GetBlockByHeight(context.Background(), []uint64{10, 11, 12})
 	if err != nil {
@@ -116,8 +186,7 @@ func TestGetBlockByHeight_DrainsStream(t *testing.T) {
 
 func TestGetBlockByHeight_EmptyRange(t *testing.T) {
 	fake := &fakeBaseNodeServer{blocks: map[uint64]*tari_generated.Block{}}
-	client, cleanup := startFakeServer(t, fake)
-	defer cleanup()
+	client := startFakeServers(t, fake)
 
 	got, err := client.GetBlockByHeight(context.Background(), []uint64{999})
 	if err != nil {
@@ -130,43 +199,13 @@ func TestGetBlockByHeight_EmptyRange(t *testing.T) {
 
 // TestGetTipInfo_FailoverAcrossHosts confirms a failing first host doesn't fail the
 // whole call when a second, working host is configured - same multi-host contract
-// go-tari-explorer/internal/nodeclient guarantees. A single shared dialer routes to
-// one of two distinct bufconn listeners based on the "passthrough:///<name>" target
-// grpc.NewClient resolves down to "<name>", so both hosts can be exercised through
-// one real *GRPCClient.
+// go-tari-explorer/internal/nodeclient guarantees.
 func TestGetTipInfo_FailoverAcrossHosts(t *testing.T) {
 	failing := &fakeBaseNodeServer{fail: true}
 	working := &fakeBaseNodeServer{tip: &tari_generated.TipInfoResponse{
 		Metadata: &tari_generated.MetaData{BestBlockHeight: 777},
 	}}
-
-	failLis := bufconn.Listen(1024 * 1024)
-	failServer := grpc.NewServer()
-	tari_generated.RegisterBaseNodeServer(failServer, failing)
-	go func() { _ = failServer.Serve(failLis) }()
-	defer failServer.Stop()
-
-	workLis := bufconn.Listen(1024 * 1024)
-	workServer := grpc.NewServer()
-	tari_generated.RegisterBaseNodeServer(workServer, working)
-	go func() { _ = workServer.Serve(workLis) }()
-	defer workServer.Stop()
-
-	dialer := grpc.WithContextDialer(func(ctx context.Context, addr string) (net.Conn, error) {
-		if addr == "fail" {
-			return failLis.DialContext(ctx)
-		}
-		return workLis.DialContext(ctx)
-	})
-
-	client, err := NewGRPCClient(
-		[]string{"passthrough:///fail", "passthrough:///work"},
-		dialer, grpc.WithTransportCredentials(insecure.NewCredentials()),
-	)
-	if err != nil {
-		t.Fatalf("NewGRPCClient: %v", err)
-	}
-	defer client.Close()
+	client := startFakeServers(t, failing, working)
 
 	got, err := client.GetTipInfo(context.Background())
 	if err != nil {
@@ -176,22 +215,284 @@ func TestGetTipInfo_FailoverAcrossHosts(t *testing.T) {
 		t.Fatalf("BestBlockHeight = %d, want 777", got.GetMetadata().GetBestBlockHeight())
 	}
 
-	// The cursor should now prefer the working host - a second call should not
-	// need to fail over again (best-effort check: it should still succeed).
+	// The cursor now prefers the working host: a second call does not fail over.
 	if _, err := client.GetTipInfo(context.Background()); err != nil {
 		t.Fatalf("second GetTipInfo: %v", err)
+	}
+	if n := failing.called("GetTipInfo"); n != 1 {
+		t.Errorf("failing host asked %d time(s), want once", n)
 	}
 }
 
 // TestGetTipInfo_AllHostsFail confirms every configured host failing surfaces a
 // single wrapped error mentioning every host, not a silent zero-value success.
 func TestGetTipInfo_AllHostsFail(t *testing.T) {
-	fake := &fakeBaseNodeServer{fail: true}
-	client, cleanup := startFakeServer(t, fake)
-	defer cleanup()
+	client := startFakeServers(t, &fakeBaseNodeServer{fail: true}, &fakeBaseNodeServer{fail: true})
 
 	_, err := client.GetTipInfo(context.Background())
 	if err == nil {
-		t.Fatal("expected an error when the only configured host fails, got nil")
+		t.Fatal("expected an error when every configured host fails, got nil")
+	}
+	for _, host := range []string{"passthrough:///h0", "passthrough:///h1"} {
+		if !strings.Contains(err.Error(), host) {
+			t.Errorf("error %q does not name %s", err, host)
+		}
+	}
+}
+
+func TestNewGRPCClient_RefusesBadArguments(t *testing.T) {
+	if _, err := NewGRPCClient(nil, testL1Network); err == nil {
+		t.Error("NewGRPCClient with no hosts: want an error")
+	}
+	if _, err := NewGRPCClient([]string{"127.0.0.1:18142"}, ootle.Network(0x7f)); err == nil {
+		t.Error("NewGRPCClient with an unknown network: want an error")
+	}
+	for _, n := range ootle.Networks() {
+		if _, err := NewGRPCClient([]string{"127.0.0.1:18142"}, n); err != nil {
+			t.Errorf("NewGRPCClient(%s): %v", n, err)
+		}
+	}
+}
+
+// TestGRPCClient_ChecksTheNetworkOnceBeforeFirstUse: a host is asked for its
+// network before its first call, and the answer holds for later calls.
+func TestGRPCClient_ChecksTheNetworkOnceBeforeFirstUse(t *testing.T) {
+	fake := &fakeBaseNodeServer{}
+	client := startFakeServers(t, fake)
+
+	for i := 0; i < 3; i++ {
+		if _, err := client.GetTipInfo(context.Background()); err != nil {
+			t.Fatalf("GetTipInfo #%d: %v", i+1, err)
+		}
+	}
+	if _, err := client.GetBlockByHeight(context.Background(), []uint64{1}); err != nil {
+		t.Fatalf("GetBlockByHeight: %v", err)
+	}
+	if n := fake.called("GetVersion"); n != 1 {
+		t.Errorf("GetVersion asked %d time(s), want once", n)
+	}
+}
+
+// TestL1Hosts_WrongNetworkRefused: a base node of another network fails the check
+// with ErrWrongNetwork, and is never asked for a tip or blocks.
+func TestL1Hosts_WrongNetworkRefused(t *testing.T) {
+	cases := []struct {
+		name   string
+		report uint32
+		want   string
+	}{
+		{"another network", uint32(ootle.Igor.Byte()), "reports igor (0x24)"},
+		{"mainnet, the zero value", uint32(ootle.MainNet.Byte()), "reports mainnet (0x00)"},
+		{"unknown byte", 0x7f, "reports unknown network byte 0x7f"},
+		{"not a byte", 0x126, "reports network value 294"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			fake := &fakeBaseNodeServer{}
+			fake.reportNetwork(tc.report)
+			client := startFakeServers(t, fake)
+
+			confirmed, err := client.CheckNetwork(context.Background())
+			if !errors.Is(err, ErrWrongNetwork) {
+				t.Fatalf("CheckNetwork = %d, %v; want ErrWrongNetwork", confirmed, err)
+			}
+			if confirmed != 0 {
+				t.Errorf("confirmed = %d, want 0", confirmed)
+			}
+			for _, want := range []string{tc.want, "burnclaim runs on esmeralda (0x26)", "passthrough:///h0"} {
+				if !strings.Contains(err.Error(), want) {
+					t.Errorf("error %q does not contain %q", err, want)
+				}
+			}
+
+			if _, err := client.GetTipInfo(context.Background()); !errors.Is(err, ErrWrongNetwork) {
+				t.Errorf("GetTipInfo after the check: %v, want ErrWrongNetwork", err)
+			}
+			if _, err := client.GetBlockByHeight(context.Background(), []uint64{1}); !errors.Is(err, ErrWrongNetwork) {
+				t.Errorf("GetBlockByHeight after the check: %v, want ErrWrongNetwork", err)
+			}
+			if _, err := client.CheckNetwork(context.Background()); !errors.Is(err, ErrWrongNetwork) {
+				t.Errorf("CheckNetwork again: %v, want ErrWrongNetwork", err)
+			}
+			if n := fake.called("GetTipInfo") + fake.called("GetBlocks"); n != 0 {
+				t.Errorf("the wrong-network host was asked for data %d time(s)", n)
+			}
+			if n := fake.called("GetVersion"); n != 1 {
+				t.Errorf("GetVersion asked %d time(s), want once", n)
+			}
+		})
+	}
+}
+
+// TestL1Hosts_WrongNetworkIsNotHiddenByAWorkingHost: one host of another network
+// stops every call, even with a host of the right network configured: it is a
+// configuration error, not a failed host. CheckNetwork stops at that host and
+// reports it once.
+func TestL1Hosts_WrongNetworkIsNotHiddenByAWorkingHost(t *testing.T) {
+	for _, wrongFirst := range []bool{false, true} {
+		t.Run(fmt.Sprintf("wrong host first %v", wrongFirst), func(t *testing.T) {
+			right := &fakeBaseNodeServer{}
+			wrong := &fakeBaseNodeServer{}
+			wrong.reportNetwork(uint32(ootle.Igor.Byte()))
+			fakes, wantConfirmed := []*fakeBaseNodeServer{right, wrong}, 1
+			if wrongFirst {
+				fakes, wantConfirmed = []*fakeBaseNodeServer{wrong, right}, 0
+			}
+			client := startFakeServers(t, fakes...)
+
+			confirmed, err := client.CheckNetwork(context.Background())
+			if !errors.Is(err, ErrWrongNetwork) || confirmed != wantConfirmed {
+				t.Fatalf("CheckNetwork = %d, %v; want %d confirmed, then ErrWrongNetwork", confirmed, err, wantConfirmed)
+			}
+			if n := strings.Count(err.Error(), "reports"); n != 1 {
+				t.Errorf("CheckNetwork error %q reports %d host(s), want the wrong one once", err, n)
+			}
+			if wrongFirst && right.called("GetVersion") != 0 {
+				t.Error("CheckNetwork asked a host after finding one of another network")
+			}
+			if _, err := client.GetTipInfo(context.Background()); !errors.Is(err, ErrWrongNetwork) {
+				t.Errorf("GetTipInfo: %v, want ErrWrongNetwork", err)
+			}
+			if n := right.called("GetTipInfo") + wrong.called("GetTipInfo"); n != 0 {
+				t.Errorf("hosts asked for a tip %d time(s) after a wrong-network host was found", n)
+			}
+		})
+	}
+}
+
+// TestL1Hosts_UncheckedHostIsCheckedBeforeFirstUse: a host that could not be asked at
+// startup is asked before it is first used, and refused then if it is on another
+// network.
+func TestL1Hosts_UncheckedHostIsCheckedBeforeFirstUse(t *testing.T) {
+	late := &fakeBaseNodeServer{}
+	late.failVersion(status.Error(codes.Unavailable, "connection refused"))
+	right := &fakeBaseNodeServer{}
+	client := startFakeServers(t, late, right)
+
+	confirmed, err := client.CheckNetwork(context.Background())
+	if confirmed != 1 || err == nil || errors.Is(err, ErrWrongNetwork) {
+		t.Fatalf("CheckNetwork = %d, %v; want 1 confirmed and the unreachable host's error", confirmed, err)
+	}
+	if !strings.Contains(err.Error(), "passthrough:///h0: network check:") || strings.Contains(err.Error(), "h1") {
+		t.Errorf("CheckNetwork error %q, want only the first host's failed check", err)
+	}
+
+	// The first host comes up on another network. The failover cursor is still on
+	// it, so the next call asks it first.
+	late.failVersion(nil)
+	late.reportNetwork(uint32(ootle.StageNet.Byte()))
+	if _, err := client.GetTipInfo(context.Background()); !errors.Is(err, ErrWrongNetwork) {
+		t.Fatalf("GetTipInfo: %v, want ErrWrongNetwork", err)
+	}
+	if n := late.called("GetTipInfo") + right.called("GetTipInfo"); n != 0 {
+		t.Errorf("hosts asked for a tip %d time(s), want none", n)
+	}
+}
+
+// TestL1Hosts_HostWhoseCheckFailsIsNotUsed: a host whose check fails is skipped like
+// a failed call, asked again on the next call, and used once it passes.
+func TestL1Hosts_HostWhoseCheckFailsIsNotUsed(t *testing.T) {
+	denied := &fakeBaseNodeServer{tip: &tari_generated.TipInfoResponse{
+		Metadata: &tari_generated.MetaData{BestBlockHeight: 1},
+	}}
+	denied.failVersion(status.Error(codes.PermissionDenied, "`GetVersion` method not made available"))
+	right := &fakeBaseNodeServer{tip: &tari_generated.TipInfoResponse{
+		Metadata: &tari_generated.MetaData{BestBlockHeight: 2},
+	}}
+	client := startFakeServers(t, denied, right)
+
+	tip, err := client.GetTipInfo(context.Background())
+	if err != nil {
+		t.Fatalf("GetTipInfo: %v", err)
+	}
+	if tip.GetMetadata().GetBestBlockHeight() != 2 {
+		t.Errorf("tip from height %d, want the checked host's 2", tip.GetMetadata().GetBestBlockHeight())
+	}
+	if n := denied.called("GetTipInfo"); n != 0 {
+		t.Errorf("the unchecked host was asked for a tip %d time(s)", n)
+	}
+
+	// With only the unchecked host, the call fails and says why.
+	alone := startFakeServers(t, denied)
+	_, err = alone.GetTipInfo(context.Background())
+	if err == nil || errors.Is(err, ErrWrongNetwork) {
+		t.Fatalf("GetTipInfo through the unchecked host alone: %v, want a failed check", err)
+	}
+	if !strings.Contains(err.Error(), "does not allow GetVersion") {
+		t.Errorf("error %q does not say GetVersion is not allowed", err)
+	}
+
+	// Once the host answers, it is checked and used.
+	denied.failVersion(nil)
+	tip, err = alone.GetTipInfo(context.Background())
+	if err != nil {
+		t.Fatalf("GetTipInfo after the host allowed GetVersion: %v", err)
+	}
+	if tip.GetMetadata().GetBestBlockHeight() != 1 {
+		t.Errorf("tip from height %d, want 1", tip.GetMetadata().GetBestBlockHeight())
+	}
+}
+
+// TestL1Hosts_NetworkRecheckedAfterInterval: a host's check holds for
+// NetworkRecheckAfter; after that it is asked again, and refused if its network
+// changed.
+func TestL1Hosts_NetworkRecheckedAfterInterval(t *testing.T) {
+	fake := &fakeBaseNodeServer{}
+	client := startFakeServers(t, fake)
+	now := time.Date(2026, 12, 13, 0, 0, 0, 0, time.UTC)
+	client.now = func() time.Time { return now }
+
+	tipCall := func() error {
+		_, err := client.GetTipInfo(context.Background())
+		return err
+	}
+	if err := tipCall(); err != nil {
+		t.Fatalf("first call: %v", err)
+	}
+	now = now.Add(NetworkRecheckAfter - time.Second)
+	if err := tipCall(); err != nil {
+		t.Fatalf("call within the interval: %v", err)
+	}
+	if n := fake.called("GetVersion"); n != 1 {
+		t.Fatalf("GetVersion asked %d time(s) within the interval, want once", n)
+	}
+
+	now = now.Add(2 * time.Second)
+	if err := tipCall(); err != nil {
+		t.Fatalf("call after the interval: %v", err)
+	}
+	if n := fake.called("GetVersion"); n != 2 {
+		t.Fatalf("GetVersion asked %d time(s) after the interval, want twice", n)
+	}
+
+	fake.reportNetwork(uint32(ootle.NextNet.Byte()))
+	now = now.Add(NetworkRecheckAfter)
+	if err := tipCall(); !errors.Is(err, ErrWrongNetwork) {
+		t.Fatalf("call after the host changed network: %v, want ErrWrongNetwork", err)
+	}
+	if n := fake.called("GetTipInfo"); n != 3 {
+		t.Errorf("GetTipInfo served %d time(s), want 3 (none after the change)", n)
+	}
+}
+
+func TestCheckNetwork_CountsConfirmedHosts(t *testing.T) {
+	down := &fakeBaseNodeServer{}
+	down.failVersion(status.Error(codes.Unavailable, "connection refused"))
+	client := startFakeServers(t, &fakeBaseNodeServer{}, down, &fakeBaseNodeServer{})
+
+	confirmed, err := client.CheckNetwork(context.Background())
+	if confirmed != 2 {
+		t.Errorf("confirmed = %d, want 2", confirmed)
+	}
+	if err == nil || errors.Is(err, ErrWrongNetwork) || !strings.Contains(err.Error(), "passthrough:///h1: network check:") {
+		t.Errorf("CheckNetwork error = %v, want the second host's failed check", err)
+	}
+	if status.Code(err) != codes.Unavailable {
+		t.Errorf("status code of %v = %s, want Unavailable kept for callers", err, status.Code(err))
+	}
+
+	all := startFakeServers(t, &fakeBaseNodeServer{}, &fakeBaseNodeServer{})
+	if confirmed, err := all.CheckNetwork(context.Background()); confirmed != 2 || err != nil {
+		t.Errorf("CheckNetwork over two right hosts = %d, %v; want 2, nil", confirmed, err)
 	}
 }

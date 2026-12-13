@@ -11,7 +11,9 @@ import (
 	"github.com/Jagtech-Services/go-tari-grpc-lib/v3/ootle"
 	"github.com/Jagtech-Services/go-tari-grpc-lib/v3/ootle/indexer"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials"
+	"google.golang.org/grpc/status"
 
 	"github.com/Jagtech-Services/go-tari-ootle-explorer/internal/db"
 )
@@ -106,11 +108,20 @@ func TestScan_AgainstLiveL1AndLiveIndexerAndRealPostgres(t *testing.T) {
 	if os.Getenv("TEST_LIVE_L1_GRPC_TLS") == "1" {
 		dialOpts = append(dialOpts, grpc.WithTransportCredentials(credentials.NewTLS(&tls.Config{})))
 	}
-	l1, err := NewGRPCClient([]string{l1Host}, dialOpts...)
+	l1, err := NewGRPCClient([]string{l1Host}, network, dialOpts...)
 	if err != nil {
 		t.Fatalf("NewGRPCClient: %v", err)
 	}
 	defer func() { _ = l1.Close() }()
+
+	// The L1 base node must be on the indexer's network. Only an unreachable base
+	// node skips; any other failed check fails the test.
+	if _, err := l1.CheckNetwork(ctx); err != nil {
+		if !errors.Is(err, ErrWrongNetwork) && status.Code(err) == codes.Unavailable {
+			t.Skipf("SKIP: live L1 GRPC endpoint (TEST_LIVE_L1_GRPC_HOST) not reachable: %v", err)
+		}
+		t.Fatalf("live L1 network check (want %s): %v", network, err)
+	}
 
 	// Sanity-check the live L1 endpoint is actually reachable before running the
 	// full Scan against it, so a network hiccup surfaces as a clear skip here
