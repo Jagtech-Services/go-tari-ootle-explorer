@@ -439,11 +439,22 @@ components:
           format: date-time
           nullable: true
           description: >-
-            This repo's own OBSERVATION time of the claim, not a real upstream
-            claim timestamp - null until status='claimed'.
+            The time the explorer first saw the burn's claim tombstone, as
+            verified by the indexer (or unverified, when burnclaim runs with
+            -accept-unverified-claims) - an observation time, not the claim's
+            own timestamp. Null until status='claimed'.
         status:
           type: string
           enum: [pending, claimed, stuck]
+          description: >-
+            pending - no claim seen yet. claimed - the indexer served the
+            burn's claim tombstone, verified unless burnclaim runs with
+            -accept-unverified-claims. stuck - older than the network's
+            base_layer_confirmations plus the configured margin, and the
+            indexer last answered that no claim tombstone exists; stuck burns
+            are rechecked and become claimed once the claim appears. The
+            explorer verifies none of this itself: it reports the indexer's
+            answers.
 
     ApiTemplateRegistryRow:
       type: object

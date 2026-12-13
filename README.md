@@ -11,8 +11,8 @@ One service, one Postgres store, four data surfaces:
    from a [`tari_indexer`](https://github.com/tari-project/tari-ootle) REST API.
 2. **Validator/committee health** — committee membership, consensus status, connection counts,
    polled from `tari_validator_node` JSON-RPC.
-3. **Burn-claim tracking** — joins L1 burn UTXOs (via `go-tari-grpc-lib`) against L2 claim
-   transactions, flags stuck/pending claims.
+3. **Burn-claim tracking** — joins L1 burns (via `go-tari-grpc-lib`) against their L2 claim
+   tombstones, flags stuck/pending claims.
 4. **Template registry mirror** — indexes the community template-metadata server's catalogue
    (name, tags, category, metadata hash, publish history) for browsable discovery.
 

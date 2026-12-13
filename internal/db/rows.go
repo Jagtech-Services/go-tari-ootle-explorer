@@ -400,9 +400,10 @@ func (d *DB) ListBurnClaimsByStatus(ctx context.Context, status string) ([]BurnC
 // looks the row up by (it queries the indexer using the commitment, has no kernel
 // hash to hand at that point). claimedAt is this repo's own OBSERVATION time, not a
 // real upstream claim timestamp - see migration 0003's comment on why the substate
-// this is derived from carries no timestamp at all. A no-op (0 rows affected) if the
-// commitment is unknown or already claimed; callers don't need to treat that as an
-// error - see internal/burnclaim's own doc comment.
+// this is derived from carries no timestamp at all. It moves a 'stuck' row too: stuck
+// is an alert, and internal/burnclaim rechecks stuck burns. A no-op (0 rows affected)
+// if the commitment is unknown or already claimed; callers don't need to treat that as
+// an error - see internal/burnclaim's own doc comment.
 func (d *DB) MarkBurnClaimed(ctx context.Context, commitment string, claimedAt time.Time) error {
 	_, err := d.Pool.Exec(ctx, `
 		UPDATE burn_claims SET status = 'claimed', claimed_at = $2

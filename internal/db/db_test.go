@@ -575,6 +575,21 @@ func TestBurnClaimRowMethods_AgainstRealPostgres(t *testing.T) {
 	if len(remaining) != 0 {
 		t.Errorf("remaining pending = %d, want 0", len(remaining))
 	}
+
+	// 'stuck' is an alert, not a final state: a stuck burn whose claim appears later
+	// (internal/burnclaim rechecks stuck burns) moves to 'claimed'.
+	lateClaim := claimedAt.Add(time.Hour)
+	if err := database.MarkBurnClaimed(ctx, "commit-bb", lateClaim); err != nil {
+		t.Fatalf("MarkBurnClaimed(stuck row): %v", err)
+	}
+	var lateStatus string
+	var lateClaimedAt *time.Time
+	if err := database.Pool.QueryRow(ctx, `SELECT status, claimed_at FROM burn_claims WHERE l1_burn_tx_hash = $1`, "kernel-bb").Scan(&lateStatus, &lateClaimedAt); err != nil {
+		t.Fatalf("query stuck row after claim: %v", err)
+	}
+	if lateStatus != "claimed" || lateClaimedAt == nil || !lateClaimedAt.Equal(lateClaim) {
+		t.Errorf("stuck row after MarkBurnClaimed: status %q, claimed_at %v; want claimed at %v", lateStatus, lateClaimedAt, lateClaim)
+	}
 }
 
 // TestUpsertTemplateRegistryMetadata_MergesWithoutClobberingOtherSourcesFields is the

@@ -122,10 +122,14 @@ answer is worse than none. These follow go-tari-grpc-lib's own rules for its Oot
   client) for committee membership, consensus status, connection counts; upserts into Postgres,
   keyed by validator identity + epoch. Skips, writing nothing, a node whose `get_identity` names
   another Ootle network than `Config.ResolveOotleNetwork`'s. Names endpoints `vn[i]`, never by URL.
-- `internal/burnclaim` — L1 side: watches L1 base-node for burn UTXOs (special-flagged, per
-  the tari-ootle README's manual burn/claim flow) via `go-tari-grpc-lib`. L2 side: watches the
-  indexer for claim transactions referencing a burn proof. Joins the two; flags a burn as
-  "stuck" once it's older than a configurable block-age threshold with no matching claim.
+- `internal/burnclaim` — L1 side: scans L1 base-node blocks for burn kernels via
+  `go-tari-grpc-lib`'s gRPC bindings. L2 side: asks the indexer, through go-tari-grpc-lib's
+  `ootle/indexer` client, whether each burn's claim tombstone (`tombstone_<commitment>`, which
+  only a claim creates) exists. A burn is marked claimed only when the indexer serves the
+  tombstone verified (or `-accept-unverified-claims` is set), and "stuck" only when it is older
+  than its network's `base_layer_confirmations` plus a configurable margin AND the indexer's
+  own 404 says no tombstone exists; an error, a timeout or an unreadable answer changes
+  nothing. Stuck burns are rechecked, and become claimed once the claim appears.
 - `internal/registry` — mirrors the community template-metadata server's catalogue (see
   `tari-cli`'s `--metadata-server-url` config and `tari metadata publish`) into Postgres —
   name, tags, category, metadata hash, publish history. Confirm the metadata server's own API
@@ -154,8 +158,8 @@ answer is worse than none. These follow go-tari-grpc-lib's own rules for its Oot
    everything else in this repo either depends on it or is independent of it. Get this real
    and working against a live testnet indexer before building the others.
 4. `internal/vnhealth` — validator health, independent subsystem.
-5. `internal/burnclaim` — depends on both L1 GRPC (`go-tari-grpc-lib`) and the indexer client
-   from step 3.
+5. `internal/burnclaim` — depends on both L1 GRPC and the indexer client, both from
+   `go-tari-grpc-lib`.
 6. `internal/registry` — independent subsystem, template metadata server client.
 7. `internal/server` — ties all four data sources together into one HTMX UI with progressive
    disclosure.

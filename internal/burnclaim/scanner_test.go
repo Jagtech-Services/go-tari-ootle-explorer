@@ -81,12 +81,24 @@ func TestBurnsInBlock_SkipsEmptyKernelHash(t *testing.T) {
 // Tracker's tests can use a plain interface fake to isolate scan/pagination logic.
 type fakeL1Client struct {
 	tip    *tari_generated.TipInfoResponse
+	tipErr error // returned by GetTipInfo when set
 	blocks map[uint64]*tari_generated.Block
 	calls  [][]uint64 // records every GetBlockByHeight call's height list, for pagination assertions
 }
 
 func (f *fakeL1Client) GetTipInfo(_ context.Context) (*tari_generated.TipInfoResponse, error) {
+	if f.tipErr != nil {
+		return nil, f.tipErr
+	}
 	return f.tip, nil
+}
+
+// tipAt returns a fakeL1Client whose tip is at height and which holds no blocks.
+func tipAt(height uint64) *fakeL1Client {
+	return &fakeL1Client{
+		tip:    &tari_generated.TipInfoResponse{Metadata: &tari_generated.MetaData{BestBlockHeight: height}},
+		blocks: map[uint64]*tari_generated.Block{},
+	}
 }
 
 func (f *fakeL1Client) GetBlockByHeight(_ context.Context, heights []uint64) ([]*tari_generated.Block, error) {
@@ -100,11 +112,18 @@ func (f *fakeL1Client) GetBlockByHeight(_ context.Context, heights []uint64) ([]
 	return out, nil
 }
 
-// fakeStore is a hand-built fake db.Store for Tracker's own tests.
+// fakeStore is a hand-built fake db.Store for Tracker's own tests. Every row lives in
+// pending; its status is claimed when claimed holds its commitment, else stuck when
+// stuck holds its L1 transaction hash, else pending, so marking a stuck row claimed
+// moves it as db.MarkBurnClaimed does.
 type fakeStore struct {
 	pending []db.BurnClaim
 	claimed map[string]bool // by commitment
 	stuck   map[string]bool // by l1_burn_tx_hash
+
+	listErr        map[string]error // ListBurnClaimsByStatus fails for these statuses
+	markClaimedErr error            // MarkBurnClaimed fails when set
+	listCalls      []string         // the status of every ListBurnClaimsByStatus call
 }
 
 func newFakeStore() *fakeStore {
@@ -122,6 +141,10 @@ func (s *fakeStore) InsertPendingBurnClaim(_ context.Context, b db.BurnClaim) er
 }
 
 func (s *fakeStore) ListBurnClaimsByStatus(_ context.Context, status string) ([]db.BurnClaim, error) {
+	s.listCalls = append(s.listCalls, status)
+	if err := s.listErr[status]; err != nil {
+		return nil, err
+	}
 	var out []db.BurnClaim
 	for _, b := range s.pending {
 		cur := "pending"
@@ -138,6 +161,9 @@ func (s *fakeStore) ListBurnClaimsByStatus(_ context.Context, status string) ([]
 }
 
 func (s *fakeStore) MarkBurnClaimed(_ context.Context, commitment string, _ time.Time) error {
+	if s.markClaimedErr != nil {
+		return s.markClaimedErr
+	}
 	s.claimed[commitment] = true
 	return nil
 }
