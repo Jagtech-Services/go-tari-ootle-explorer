@@ -16,6 +16,11 @@ One service, one Postgres store, four data surfaces:
 4. **Template registry mirror** — indexes the community template-metadata server's catalogue
    (name, tags, category, metadata hash, publish history) for browsable discovery.
 
+Every Ootle call goes through the `ootle/indexer` and `ootle/validatornode` clients of
+[`go-tari-grpc-lib`](https://github.com/Jagtech-Services/go-tari-grpc-lib), which mirror one
+tari-ootle release (v0.57.0) and are checked against its Rust source; the L1 side uses the
+same library's generated gRPC bindings.
+
 This is a **v1 foundation** — real (not stubbed) core pieces for each surface, not the full
 eventual feature set. See `AGENTS.md` for the detailed design brief, build order, and the
 real upstream API surface this repo talks to (verified against `tari-project/tari-ootle`

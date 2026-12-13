@@ -15,26 +15,33 @@ working in this repository. Read this before making changes.
   validator/committee health, (3) L1→L2 burn-claim tracking, (4) community template registry
   mirror. Foundational/v1 scope — a working skeleton with real (not stub) core pieces for each
   surface, not the full eventual feature set.
-- **Module path:** `github.com/Snipa22/go-tari-ootle-explorer`
+- **Module path:** `github.com/Jagtech-Services/go-tari-ootle-explorer`
 - **Primary real upstream sources this repo talks to** (verify method names/shapes against
-  these live, don't guess — see "Primary source" below):
-  - `tari_indexer`'s REST API (default port varies by network config) — this is the PRIMARY
-    data source. Confirmed real routes as of tari-ootle commit `d89dc92` (2026-09-11):
-    `/network`, `/network/economics`, `/network/stats`, `/network/connections`, `/validators`,
-    `/substates/{fetch,watched,{substate_id}}`, `/transactions/{,dry-run,recent,{id},{id}/result,events,events/stream}`,
-    `/templates/{cached,watched,catalogue,catalogue/{addr},{addr}}`, `/non-fungibles`,
-    `/utxos/{,fetch,stream}`, `/transaction-receipts/{,{address}}`, `/resources/{xtr,tari,{addr}}`,
-    `/epoch-checkpoints/{,latest}`, `/events` (SSE), `/health`, `/ready`, `/identity`, `/info`.
-    Source: `applications/tari_indexer/src/rest_api/server.rs`.
-  - `tari_validator_node`'s JSON-RPC (`/json_rpc`) — SECONDARY source, used specifically for
-    committee/consensus health data the indexer's REST API doesn't surface: `get_committee`,
-    `get_all_vns`, `get_shard_key`, `get_consensus_status`, `get_epoch_manager_stats`,
-    `get_comms_stats`, `get_connections`, `get_identity`. Source:
+  these, don't guess — see "Primary source" below). The routes and methods below are the ones
+  this repo reads, checked against tari-ootle **v0.57.0**
+  (`015986c1e60e7303747b9ddf514d6f5de365bf3e`, 2026-11-27), the release go-tari-grpc-lib's
+  `ootle` packages mirror:
+  - `tari_indexer`'s REST API (upstream default `127.0.0.1:18300`) — the PRIMARY data source.
+    `GET /info` (the network check, before anything is written), `GET /validators`,
+    `GET /epoch-checkpoints/latest/shard-groups` and `GET /epoch-checkpoints` (per-shard
+    checkpoint history), `GET /templates/catalogue`, and `GET /substates/{substate_id}` (the
+    burn-claim tombstone lookup). No v0.57 indexer route serves blocks: the end-of-epoch
+    header inside a checkpoint is CBOR, which this repo does not decode. Router:
+    `applications/tari_indexer/src/rest_api/server.rs`.
+  - `tari_validator_node`'s JSON-RPC (`POST /json_rpc`, upstream default `127.0.0.1:18200`) —
+    SECONDARY source, for committee/consensus health the indexer doesn't serve:
+    `get_identity`, `get_consensus_status`, `get_epoch_manager_stats`, `get_all_vns`,
+    `get_comms_stats`, `get_connections`. Dispatcher:
     `applications/tari_validator_node/src/json_rpc/server.rs`.
-  - L1 base node (via `go-tari-grpc-lib`, same as `go-tari-explorer`) — only needed for the
-    burn-claim tracker's L1 side (watching burnt UTXOs). Reuse `go-tari-grpc-lib`, don't
-    re-implement a GRPC client.
-- **Depends on:** `go-tari-grpc-lib` (L1 GRPC types, for burn-claim's L1 side only).
+  - L1 base node gRPC (via `go-tari-grpc-lib`'s `tari_generated`, generated from Tari
+    `v6.3.0`, same as `go-tari-explorer`) — only needed for the burn-claim tracker's L1 side
+    (watching burn kernels). Reuse `go-tari-grpc-lib`, don't re-implement a GRPC client.
+- **Depends on:** `github.com/Jagtech-Services/go-tari-grpc-lib/v3`, pinned to an exact
+  version in `go.mod` (a pseudo-version until the release that carries the Ootle clients is
+  tagged): its `tari_generated` L1 gRPC types for burn-claim's L1 side, and its
+  `ootle/indexer` and `ootle/validatornode` clients for every Ootle call. Those clients track
+  one tari-ootle release (`ootle.UpstreamVersion`), checked against the Rust source by the
+  library's drift checks.
 - **Versioning note:** single-module repo — release-please `release-type: simple` (matches
   `go-tari-explorer`'s convention, not `go-tari-tools`' per-path monorepo mode).
 
@@ -55,6 +62,34 @@ client call against the indexer REST API or validator JSON-RPC:
    model (`Authorization: Bearer <api-key>`, minted with specific permission scopes) — reuse
    this exact auth pattern for anything in this repo that needs to talk to a wallet daemon
    (none of v1 does yet; the MCP gateway follow-up project will).
+
+## Ootle safety rules
+
+People read this explorer as the truth about the network and about their burns, so a wrong
+answer is worse than none. These follow go-tari-grpc-lib's own rules for its Ootle clients
+(its `AGENTS.md`, and its `README.md`'s "Ootle clients" section):
+
+- Never read an error, a non-2xx answer, a timeout, or a truncated, oversize or malformed
+  answer as "not found", "empty", "claimed", "unclaimed" or any other final status. Such a
+  failure leaves every stored row as it was. Only `indexer.IsNotFound` (a 404 an indexer
+  handler answered) means "not found"; `indexer.IsRouteNotFound` (a 404 without the
+  indexer's error body) is a configuration error.
+- Never zero-fill a missing field: store NULL, or write nothing, never a placeholder 0 or "".
+- Never put a URL (or its userinfo, path or query), a token, a key, or a DSN with its password
+  in a log line, an error, an HTTP answer or test output. Identify endpoints by label
+  (`indexer`, `vn[0]`, ...). A bare `host:port` may appear: the library's transport errors
+  keep Go's own text, which can name the host and port dialled or the host name looked up
+  (the library documents this, and never adds userinfo, path or query), and an L1 gRPC error
+  can name the `host:port` dialled.
+- Only `jsonrpc.ErrNotSent` (`indexer.ErrNotSent` is the same error) proves a request was
+  never sent; its absence proves nothing.
+- Check that a source serves the configured Ootle network before writing anything it says,
+  and refuse one that serves another.
+- This repo submits no transaction. If it ever shows a transaction's outcome: only a
+  Finalized Commit settles it (and a fee-intent commit may or may not hold what the
+  transaction was built to do), an indexer's Rejected is only that indexer's own record, and
+  an indexer or validator-node Abort is not final until the network's epoch is more than 3
+  epochs past the transaction's `max_epoch`.
 
 ## Layout (target — build incrementally, don't front-load stub packages)
 
