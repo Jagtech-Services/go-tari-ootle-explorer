@@ -36,7 +36,8 @@ type fakeIndexer struct {
 	latestErr error
 	stored    []indexer.EpochCheckpointEntry
 	listErr   error
-	// listHook, when set, answers ListEpochCheckpoints instead.
+	// listHook, when set, answers ListEpochCheckpoints instead. It runs with mu held,
+	// so it may call storedPage.
 	listHook func(indexer.ListEpochCheckpointsRequest) (*indexer.ListEpochCheckpointsResponse, error)
 
 	catalogue    []indexer.TemplateCatalogueItem
@@ -83,6 +84,11 @@ func (f *fakeIndexer) ListEpochCheckpoints(_ context.Context, req indexer.ListEp
 	if f.listErr != nil {
 		return nil, f.listErr
 	}
+	return f.storedPage(req)
+}
+
+// storedPage answers req from stored, as the v0.57 indexer does. The caller holds mu.
+func (f *fakeIndexer) storedPage(req indexer.ListEpochCheckpointsRequest) (*indexer.ListEpochCheckpointsResponse, error) {
 	if req.Shard == nil || req.FromEpoch == nil || req.Limit == nil || req.IncludeCommittees {
 		return nil, fmt.Errorf("fake: unexpected request %+v", req)
 	}
@@ -137,12 +143,13 @@ type fakeStore struct {
 	checkpoints map[db.CheckpointCursor]db.EpochCheckpoint
 	templates   map[string]db.TemplateRegistryEntry
 	inserted    []db.CheckpointCursor // in insertion order
+	insertCalls int
 
 	upsertValidatorErr error
 	maxEpochErr        error
 	insertErr          error
 	insertErrFor       map[db.CheckpointCursor]error // per checkpoint, after insertErr
-	latestForShardErr  error
+	latestEpochsErr    error
 	upsertTemplateErr  error
 }
 
@@ -182,6 +189,7 @@ func (f *fakeStore) MaxValidatorEpoch(context.Context) (uint64, bool, error) {
 }
 
 func (f *fakeStore) InsertEpochCheckpoint(_ context.Context, c db.EpochCheckpoint) (bool, string, error) {
+	f.insertCalls++
 	if f.insertErr != nil {
 		return false, "", f.insertErr
 	}
@@ -197,20 +205,36 @@ func (f *fakeStore) InsertEpochCheckpoint(_ context.Context, c db.EpochCheckpoin
 	return true, c.CheckpointSHA256, nil
 }
 
-func (f *fakeStore) LatestCheckpointEpochForShard(_ context.Context, shard uint32) (uint64, bool, error) {
-	if f.latestForShardErr != nil {
-		return 0, false, f.latestForShardErr
+func (f *fakeStore) LatestCheckpointEpochsOfShards(_ context.Context, start, end uint32) (uint64, uint64, bool, error) {
+	if f.latestEpochsErr != nil {
+		return 0, 0, false, f.latestEpochsErr
 	}
 	var (
-		latest uint64
-		ok     bool
+		lowest, highest uint64
+		ok              bool
 	)
-	for k := range f.checkpoints {
-		if k.ShardGroupStart <= shard && shard <= k.ShardGroupEndInclusive && (!ok || k.Epoch > latest) {
-			latest, ok = k.Epoch, true
+	for shard := start; shard <= end; shard++ {
+		var (
+			latest uint64
+			held   bool
+		)
+		for k := range f.checkpoints {
+			if k.ShardGroupStart <= shard && shard <= k.ShardGroupEndInclusive && (!held || k.Epoch > latest) {
+				latest, held = k.Epoch, true
+			}
 		}
+		if !held {
+			continue
+		}
+		if !ok || latest < lowest {
+			lowest = latest
+		}
+		if !ok || latest > highest {
+			highest = latest
+		}
+		ok = true
 	}
-	return latest, ok, nil
+	return lowest, highest, ok, nil
 }
 
 func (f *fakeStore) UpsertTemplateRegistryEntry(_ context.Context, t db.TemplateRegistryEntry) error {
@@ -584,19 +608,7 @@ func TestSyncCheckpoints_FillsTheGapSinceTheLastRecorded(t *testing.T) {
 	if got := strings.Join(store.checkpointKeys(), ","); got != want {
 		t.Errorf("recorded %s, want %s", got, want)
 	}
-	if len(idx.listRequests) != 2 {
-		t.Fatalf("history requests = %d, want one per shard group", len(idx.listRequests))
-	}
-	for i, w := range []struct {
-		shard uint32
-		from  uint64
-	}{{1, 1091}, {129, 1094}} {
-		r := idx.listRequests[i]
-		if *r.Shard != w.shard || *r.FromEpoch != w.from || *r.Limit != CheckpointPageSize || r.IncludeCommittees {
-			t.Errorf("history request %d = shard %d from %d limit %d, want shard %d from %d limit %d",
-				i, *r.Shard, *r.FromEpoch, *r.Limit, w.shard, w.from, CheckpointPageSize)
-		}
-	}
+	wantHistoryRequests(t, idx, historyRequest{1, 1091}, historyRequest{129, 1094})
 	row := store.checkpoints[db.CheckpointCursor{Epoch: 1092, ShardGroupStart: 1, ShardGroupEndInclusive: 128}]
 	if row.CheckpointSHA256 != sha256Hex(checkpoint(1092, 1, 128).Checkpoint) {
 		t.Errorf("1092:1-128 sha256 = %s, want the hash of its bytes", row.CheckpointSHA256)
@@ -623,6 +635,242 @@ func TestSyncCheckpoints_HistoryAcrossASplit(t *testing.T) {
 	want := "1091:1-256,1092:1-128,1093:1-128,1092:129-256,1093:129-256"
 	if got := strings.Join(store.checkpointKeys(), ","); got != want {
 		t.Errorf("recorded %s, want %s", got, want)
+	}
+}
+
+// historyRequest is a GET /epoch-checkpoints request of the history: a shard's
+// checkpoints from an epoch.
+type historyRequest struct {
+	shard uint32
+	from  uint64
+}
+
+// wantHistoryRequests checks that the history asked for exactly want, in order, each
+// for a page of CheckpointPageSize.
+func wantHistoryRequests(t *testing.T, idx *fakeIndexer, want ...historyRequest) {
+	t.Helper()
+	got := make([]historyRequest, len(idx.listRequests))
+	for i, r := range idx.listRequests {
+		if r.Shard == nil || r.FromEpoch == nil || r.Limit == nil || *r.Limit != CheckpointPageSize || r.IncludeCommittees {
+			t.Errorf("history request %d = %+v, want a shard's page of %d from an epoch", i, r, CheckpointPageSize)
+			return
+		}
+		got[i] = historyRequest{*r.Shard, *r.FromEpoch}
+	}
+	if fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Errorf("history requests (shard, from) = %v, want %v", got, want)
+	}
+}
+
+// mergedGroups is an indexer whose shard groups 1-128 and 129-256 made their
+// checkpoints of epochs from to to and then merged: 1-256 made the checkpoint of
+// epoch to+1, the latest. It returns the checkpoints in the order the explorer
+// records them.
+func mergedGroups(from, to uint64) (*fakeIndexer, []string) {
+	idx := &fakeIndexer{latest: []indexer.EpochCheckpointEntry{checkpoint(to+1, 1, 256)}}
+	var keys []string
+	for epoch := from; epoch <= to; epoch++ {
+		idx.stored = append(idx.stored, checkpoint(epoch, 1, 128), checkpoint(epoch, 129, 256))
+		keys = append(keys, fmt.Sprintf("%d:1-128", epoch), fmt.Sprintf("%d:129-256", epoch))
+	}
+	idx.stored = append(idx.stored, checkpoint(to+1, 1, 256))
+	return idx, append(keys, fmt.Sprintf("%d:1-256", to+1))
+}
+
+// TestSyncCheckpoints_HistoryAcrossAMerge: shard groups 1-128 and 129-256 are recorded
+// at epoch 10, and the indexer's latest checkpoint is 1-256's of epoch 21, after they
+// merged. The checkpoints of both groups in epochs 11 to 20 are recorded, in
+// ascending epochs, before 1-256's, though no shard group the indexer serves now
+// starts at shard 129: the shard after 1-128 is read too.
+func TestSyncCheckpoints_HistoryAcrossAMerge(t *testing.T) {
+	idx, want := mergedGroups(11, 20)
+	store := newFakeStore()
+	store.record(checkpoint(10, 1, 128), checkpoint(10, 129, 256))
+
+	if err := New(idx, store).syncCheckpoints(context.Background()); err != nil {
+		t.Fatalf("syncCheckpoints() error = %v", err)
+	}
+	if got := strings.Join(store.checkpointKeys(), ","); got != strings.Join(want, ",") {
+		t.Errorf("recorded %s, want %s", got, strings.Join(want, ","))
+	}
+	wantHistoryRequests(t, idx, historyRequest{1, 11}, historyRequest{129, 11})
+}
+
+// TestSyncCheckpoints_HistoryOfASplitUndoneInTheGap: shard group 1-256 split at epoch
+// 13 and merged again at 17, all while the explorer did not run. Shard 129 is read
+// from epoch 13, the first in which a shard group read ends before it, and a
+// checkpoint both shards' pages hold is written once.
+func TestSyncCheckpoints_HistoryOfASplitUndoneInTheGap(t *testing.T) {
+	idx := &fakeIndexer{latest: []indexer.EpochCheckpointEntry{checkpoint(21, 1, 256)}}
+	var want []string
+	for epoch := uint64(11); epoch <= 21; epoch++ {
+		if epoch >= 13 && epoch <= 16 {
+			idx.stored = append(idx.stored, checkpoint(epoch, 1, 128), checkpoint(epoch, 129, 256))
+			want = append(want, fmt.Sprintf("%d:1-128", epoch), fmt.Sprintf("%d:129-256", epoch))
+			continue
+		}
+		idx.stored = append(idx.stored, checkpoint(epoch, 1, 256))
+		want = append(want, fmt.Sprintf("%d:1-256", epoch))
+	}
+	store := newFakeStore()
+	store.record(checkpoint(10, 1, 256))
+
+	if err := New(idx, store).syncCheckpoints(context.Background()); err != nil {
+		t.Fatalf("syncCheckpoints() error = %v", err)
+	}
+	if got := strings.Join(store.checkpointKeys(), ","); got != strings.Join(want, ",") {
+		t.Errorf("recorded %s, want %s", got, strings.Join(want, ","))
+	}
+	wantHistoryRequests(t, idx, historyRequest{1, 11}, historyRequest{129, 13})
+	if store.insertCalls != len(want) {
+		t.Errorf("%d inserts for %d checkpoints: one that two pages hold was written twice", store.insertCalls, len(want))
+	}
+}
+
+// TestSyncCheckpoints_HistoryFromTheOldestShard: the history of a shard group starts
+// after the oldest of its shards' latest recorded checkpoints. 129-256 was recorded
+// up to epoch 15 only, though 1-128 was up to 20, when they merged at 21.
+func TestSyncCheckpoints_HistoryFromTheOldestShard(t *testing.T) {
+	idx, _ := mergedGroups(11, 20)
+	store := newFakeStore()
+	for epoch := uint64(11); epoch <= 20; epoch++ {
+		store.record(checkpoint(epoch, 1, 128))
+		if epoch <= 15 {
+			store.record(checkpoint(epoch, 129, 256))
+		}
+	}
+
+	if err := New(idx, store).syncCheckpoints(context.Background()); err != nil {
+		t.Fatalf("syncCheckpoints() error = %v", err)
+	}
+	want := "16:129-256,17:129-256,18:129-256,19:129-256,20:129-256,21:1-256"
+	if got := strings.Join(store.checkpointKeys(), ","); got != want {
+		t.Errorf("recorded %s, want %s", got, want)
+	}
+	wantHistoryRequests(t, idx, historyRequest{1, 16}, historyRequest{129, 16})
+}
+
+// TestSyncCheckpoints_HistoryErrorOfAnotherShardWritesNothingOfItsWindow: a page of
+// the shard after a shard group that the indexer fails to answer is a failure, not an
+// epoch without checkpoints. Nothing of its window is recorded, nor the latest
+// checkpoint, and the next pass records it all.
+func TestSyncCheckpoints_HistoryErrorOfAnotherShardWritesNothingOfItsWindow(t *testing.T) {
+	idx, want := mergedGroups(11, 20)
+	down := true
+	idx.listHook = func(req indexer.ListEpochCheckpointsRequest) (*indexer.ListEpochCheckpointsResponse, error) {
+		if down && *req.Shard == 129 {
+			return nil, &indexer.StatusError{StatusCode: http.StatusServiceUnavailable, Message: "busy"}
+		}
+		return idx.storedPage(req)
+	}
+	store := newFakeStore()
+	store.record(checkpoint(10, 1, 128), checkpoint(10, 129, 256))
+	e := New(idx, store)
+
+	err := e.syncCheckpoints(context.Background())
+	var status *indexer.StatusError
+	if !errors.As(err, &status) || !strings.Contains(err.Error(), "shard group 1-256: shard 129 from epoch 11") {
+		t.Fatalf("syncCheckpoints() error = %v, want the failed request of shard 129", err)
+	}
+	if len(store.inserted) != 0 {
+		t.Fatalf("recorded %v, want nothing", store.checkpointKeys())
+	}
+
+	down = false
+	if err := e.syncCheckpoints(context.Background()); err != nil {
+		t.Fatalf("syncCheckpoints() [2] error = %v", err)
+	}
+	if got := strings.Join(store.checkpointKeys(), ","); got != strings.Join(want, ",") {
+		t.Errorf("recorded %s, want %s", got, strings.Join(want, ","))
+	}
+}
+
+// TestSyncCheckpoints_TwoCheckpointsOfOneShardGroupInAWindow: two pages that hold other
+// bytes for the same epoch and shard group are an answer the explorer does not
+// record: nothing of the window is written.
+func TestSyncCheckpoints_TwoCheckpointsOfOneShardGroupInAWindow(t *testing.T) {
+	idx := &fakeIndexer{
+		latest: []indexer.EpochCheckpointEntry{checkpoint(14, 1, 256)},
+		stored: []indexer.EpochCheckpointEntry{
+			checkpoint(11, 1, 128), checkpoint(11, 129, 256),
+			checkpoint(12, 1, 256), checkpoint(13, 1, 256), checkpoint(14, 1, 256),
+		},
+	}
+	idx.listHook = func(req indexer.ListEpochCheckpointsRequest) (*indexer.ListEpochCheckpointsResponse, error) {
+		resp, err := idx.storedPage(req)
+		if err == nil && *req.Shard == 129 {
+			for i, c := range resp.Checkpoints {
+				if c.Epoch == 12 {
+					resp.Checkpoints[i].Checkpoint = []byte("other bytes")
+				}
+			}
+		}
+		return resp, err
+	}
+	store := newFakeStore()
+	store.record(checkpoint(10, 1, 256))
+
+	err := New(idx, store).syncCheckpoints(context.Background())
+	if err == nil || !strings.Contains(err.Error(), "two checkpoints of epoch 12 shard group 1-256") {
+		t.Fatalf("syncCheckpoints() error = %v, want the two checkpoints refused", err)
+	}
+	if len(store.inserted) != 0 {
+		t.Errorf("recorded %v, want nothing", store.checkpointKeys())
+	}
+}
+
+// TestSyncCheckpoints_HistoryPagesPerPassAreBounded: a long gap across a merge reads
+// at most MaxCheckpointPagesPerGroup pages a pass, two a window here, and takes
+// several passes; the latest checkpoint comes last.
+func TestSyncCheckpoints_HistoryPagesPerPassAreBounded(t *testing.T) {
+	const first, merged = 100, 100 + CheckpointPageSize*MaxCheckpointPagesPerGroup + 50
+	idx, want := mergedGroups(first+1, merged-1)
+	store := newFakeStore()
+	store.record(checkpoint(first, 1, 128), checkpoint(first, 129, 256))
+	logs := captureLog(t)
+	e := New(idx, store)
+
+	for pass := 1; pass <= 3; pass++ {
+		idx.listRequests = nil
+		if err := e.syncCheckpoints(context.Background()); err != nil {
+			t.Fatalf("pass %d: %v", pass, err)
+		}
+		if n := len(idx.listRequests); n > MaxCheckpointPagesPerGroup {
+			t.Errorf("pass %d read %d pages, want at most %d", pass, n, MaxCheckpointPagesPerGroup)
+		}
+		if pass == 1 {
+			if got, want := len(store.inserted), CheckpointPageSize*MaxCheckpointPagesPerGroup; got != want {
+				t.Errorf("pass 1 recorded %d checkpoints, want %d", got, want)
+			}
+			// Two pages a window: five windows of CheckpointPageSize epochs.
+			msg := fmt.Sprintf("shard group 1-256: recorded history up to epoch %d of %d; the next pass goes on",
+				first+MaxCheckpointPagesPerGroup/2*CheckpointPageSize, merged)
+			if !strings.Contains(logs.String(), msg) {
+				t.Errorf("log %q does not say %q", logs, msg)
+			}
+		}
+	}
+	if got := strings.Join(store.checkpointKeys(), ","); got != strings.Join(want, ",") {
+		t.Errorf("after three passes recorded %d checkpoints, want %d in ascending epochs", len(store.inserted), len(want))
+	}
+}
+
+// TestSyncCheckpoints_RefusesAShardGroupThatIsNotOne: a latest checkpoint whose shard
+// group is no range of shards is refused, and nothing is asked or written for it.
+func TestSyncCheckpoints_RefusesAShardGroupThatIsNotOne(t *testing.T) {
+	for _, group := range []indexer.ShardGroup{{Start: 129, EndInclusive: 128}, {Start: 1, EndInclusive: 257}} {
+		bad := checkpoint(21, group.Start, group.EndInclusive)
+		idx := &fakeIndexer{latest: []indexer.EpochCheckpointEntry{bad}}
+		store := newFakeStore()
+		store.record(checkpoint(10, 1, 256))
+
+		err := New(idx, store).syncCheckpoints(context.Background())
+		if err == nil || !strings.Contains(err.Error(), "shard group "+group.String()+", which is not a range of shards") {
+			t.Errorf("shard group %s: syncCheckpoints() error = %v, want it refused", group, err)
+		}
+		if len(store.inserted) != 0 || len(idx.listRequests) != 0 {
+			t.Errorf("shard group %s: recorded %v after %d history requests, want nothing", group, store.checkpointKeys(), len(idx.listRequests))
+		}
 	}
 }
 
@@ -698,8 +946,6 @@ func TestSyncCheckpoints_HistoryErrorRecordsNotTheLatest(t *testing.T) {
 	}
 }
 
-// TestSyncCheckpoints_RefusesAHistoryPageOutOfOrder: a history page whose checkpoints
-// are not the shard's next ones, in ascending epochs, is refused.
 // A history checkpoint the store fails to record leaves the gap open: the latest
 // checkpoint is not recorded after it, and the next pass goes on from the last one
 // recorded.
@@ -770,14 +1016,14 @@ func TestSyncCheckpoints_ShortHistoryPageEndsTheHistory(t *testing.T) {
 	}
 }
 
-// A store that cannot say what it holds for a shard writes nothing for the group:
-// read as "nothing recorded", the error would record the latest checkpoint without
-// the history before it, and close the gap for good.
+// A store that cannot say what it holds for a group's shards writes nothing for the
+// group: read as "nothing recorded", the error would record the latest checkpoint
+// without the history before it, and close the gap for good.
 func TestSyncCheckpoints_StoreReadErrorWritesNothing(t *testing.T) {
 	idx := &fakeIndexer{latest: []indexer.EpochCheckpointEntry{checkpoint(1095, 1, 128), checkpoint(1095, 129, 256)}}
 	store := newFakeStore()
 	boom := errors.New("store read boom")
-	store.latestForShardErr = boom
+	store.latestEpochsErr = boom
 
 	err := New(idx, store).syncCheckpoints(context.Background())
 	if !errors.Is(err, boom) {
@@ -793,6 +1039,9 @@ func TestSyncCheckpoints_StoreReadErrorWritesNothing(t *testing.T) {
 	}
 }
 
+// TestSyncCheckpoints_RefusesAHistoryPageOutOfOrder: a history page whose checkpoints
+// are not the shard's next ones, in ascending epochs, is refused, and nothing of its
+// window is recorded.
 func TestSyncCheckpoints_RefusesAHistoryPageOutOfOrder(t *testing.T) {
 	over := make([]indexer.EpochCheckpointEntry, CheckpointPageSize+1)
 	for i := range over {
@@ -845,6 +1094,27 @@ func TestSyncCheckpoints_IndexerBehindWritesNothingForTheGroup(t *testing.T) {
 	}
 	if got := strings.Join(store.checkpointKeys(), ","); got != "1091:129-256" {
 		t.Errorf("recorded %s, want only 1091:129-256", got)
+	}
+}
+
+// TestSyncCheckpoints_IndexerBehindAnyShardOfTheGroup: the latest checkpoint of a
+// shard group is compared with the latest recorded for each of its shards, not only
+// for its first: 129-256 is recorded at epoch 1092, so 1-256's latest of epoch 1085
+// is from an indexer behind it, though shard 1 is recorded only up to 1080.
+func TestSyncCheckpoints_IndexerBehindAnyShardOfTheGroup(t *testing.T) {
+	idx, _ := mergedGroups(1081, 1084)
+	store := newFakeStore()
+	store.record(checkpoint(1080, 1, 128), checkpoint(1092, 129, 256))
+
+	err := New(idx, store).syncCheckpoints(context.Background())
+	if !errors.Is(err, ErrIndexerBehind) {
+		t.Fatalf("syncCheckpoints() error = %v, want ErrIndexerBehind", err)
+	}
+	if !strings.Contains(err.Error(), "shard group 1-256 is of epoch 1085, and epoch 1092 is recorded") {
+		t.Errorf("error %q does not name the group and both epochs", err)
+	}
+	if len(store.inserted) != 0 || len(idx.listRequests) != 0 {
+		t.Errorf("recorded %v after %d history requests, want nothing", store.checkpointKeys(), len(idx.listRequests))
 	}
 }
 

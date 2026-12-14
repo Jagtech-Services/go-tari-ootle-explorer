@@ -120,9 +120,10 @@ answer is worse than none. These follow go-tari-grpc-lib's own rules for its Oot
   calls `Migrate` at startup; it holds a Postgres advisory lock while it migrates, so binaries
   may start at once. Never change its lock key.
 - `internal/explorer` — polls the indexer through go-tari-grpc-lib's `ootle/indexer` client
-  for the validator roster, the latest epoch checkpoint of each shard group (with the
-  checkpoints since the last one recorded for the group's first shard, read per shard), and
-  the template catalogue; upserts into Postgres. One-shot backfill + polling follow modes,
+  for the validator roster, the latest epoch checkpoint of each shard group (after the
+  checkpoints that held its shards since the oldest of their last recorded ones, across
+  splits and merges, read per shard), and the template catalogue; upserts into Postgres.
+  One-shot backfill + polling follow modes,
   same shape as `go-tari-explorer/internal/indexer`. The three steps of a pass run
   independently. A checkpoint is recorded as the SHA-256 of its served CBOR, first seen wins;
   the same checkpoint served with other bytes (`ErrCheckpointChanged`), or an indexer more

@@ -27,12 +27,19 @@
 // checkpoint here but is not a block id, and nothing is verified against the epoch's
 // committee. A checkpoint is recorded once, when first seen.
 //
-// Each pass also records the checkpoints a shard group made since the latest one
-// recorded for its first shard (GET /epoch-checkpoints, one shard at a time), so the
-// epochs in which the explorer did not run are filled in, at most
-// MaxCheckpointPagesPerGroup pages per shard group and pass. A shard with nothing
-// recorded yet gets only its latest checkpoint: history before the first pass is not
-// read.
+// Each pass also fills in the epochs in which the explorer did not run. Before the
+// latest checkpoint of a shard group, it records, for every epoch since the oldest of
+// the latest checkpoints recorded for the group's shards, the checkpoints of the shard
+// groups that held those shards then, which a split or a merge may have drawn
+// otherwise. It reads them with GET /epoch-checkpoints, in windows of at least
+// CheckpointPageSize epochs and one page per shard it asks for: the group's first
+// shard, then the shard after each shard group read that ends inside the group. A
+// window is recorded once it is read whole. A pass begins no further window of a
+// shard group's history once it has read MaxCheckpointPagesPerGroup pages of it, so a
+// long gap is filled over several passes. A shard group none of whose shards has a
+// checkpoint recorded gets only its latest checkpoint: history before the first pass
+// is not read. Each epoch is read once: a checkpoint the indexer did not hold then is
+// not asked for again, nor is a shard group found only through it.
 //
 // # Answers that stop a step
 //
@@ -42,7 +49,7 @@
 // the network check cannot tell apart.
 //   - ErrIndexerBehind: the indexer's epoch is more than one epoch behind the epoch
 //     recorded for the validators, or its latest checkpoint of a shard group is more
-//     than one epoch behind the latest recorded for that group's first shard.
+//     than one epoch behind the latest recorded for a shard of that group.
 //   - ErrCheckpointChanged: the indexer serves other bytes for a checkpoint already
 //     recorded. Upstream never replaces a stored checkpoint.
 //
@@ -61,12 +68,15 @@
 package explorer
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
 	"log"
+	"math"
+	"slices"
 	"strings"
 	"time"
 
@@ -105,7 +115,9 @@ const (
 	CheckpointPageSize = 100
 
 	// MaxCheckpointPagesPerGroup bounds the checkpoint history one pass reads for a
-	// shard group. A longer gap is filled over several passes.
+	// shard group: once it has read that many pages, it begins no further window of
+	// history, and a window reads at most one page per shard of the group (see the
+	// package doc). A longer gap is filled over several passes.
 	MaxCheckpointPagesPerGroup = 10
 )
 
@@ -136,7 +148,7 @@ type Store interface {
 	UpsertValidator(ctx context.Context, v db.Validator) error
 	MaxValidatorEpoch(ctx context.Context) (epoch uint64, ok bool, err error)
 	InsertEpochCheckpoint(ctx context.Context, c db.EpochCheckpoint) (inserted bool, recordedSHA256 string, err error)
-	LatestCheckpointEpochForShard(ctx context.Context, shard uint32) (epoch uint64, ok bool, err error)
+	LatestCheckpointEpochsOfShards(ctx context.Context, start, end uint32) (lowest, highest uint64, ok bool, err error)
 	UpsertTemplateRegistryEntry(ctx context.Context, t db.TemplateRegistryEntry) error
 }
 
@@ -291,9 +303,10 @@ func (e *Explorer) syncValidators(ctx context.Context) error {
 }
 
 // syncCheckpoints records the latest checkpoint of each shard group the indexer
-// serves, with the checkpoints since the latest one recorded for the group's first
-// shard. Shard groups are independent: one that fails does not stop the others. An
-// indexer that holds no checkpoint yet serves an empty list, which records nothing.
+// serves, after the checkpoints that held the group's shards since the oldest of
+// their latest recorded ones (see syncShardGroup). Shard groups are independent: one
+// that fails does not stop the others. An indexer that holds no checkpoint yet serves
+// an empty list, which records nothing.
 func (e *Explorer) syncCheckpoints(ctx context.Context) error {
 	resp, err := e.Indexer.GetLatestShardGroupCheckpoints(ctx)
 	if err != nil {
@@ -317,94 +330,193 @@ func (e *Explorer) syncCheckpoints(ctx context.Context) error {
 }
 
 // syncShardGroup records latest, the latest checkpoint of a shard group, after the
-// checkpoints that precede it since the latest one recorded for the group's first
-// shard. It returns how many checkpoints it recorded. When the history takes more
-// than MaxCheckpointPagesPerGroup pages, it records those and leaves the rest, and
+// checkpoints that held the group's shards in the epochs before it, from the one after
+// the oldest of the shards' latest recorded checkpoints. It returns how many
+// checkpoints it recorded. When the history takes more than
+// MaxCheckpointPagesPerGroup pages, it records what it read and leaves the rest, and
 // latest, to the next pass: recording latest first would close the gap for good.
 func (e *Explorer) syncShardGroup(ctx context.Context, latest indexer.EpochCheckpointEntry) (int, error) {
-	shard := latest.ShardGroup.Start
-	last, ok, err := e.Store.LatestCheckpointEpochForShard(ctx, shard)
-	if err != nil {
-		return 0, fmt.Errorf("explorer: sync checkpoints: shard group %s: %w", latest.ShardGroup, err)
+	group := latest.ShardGroup
+	if !group.Valid() {
+		return 0, fmt.Errorf("explorer: sync checkpoints: epoch %d: the indexer answered shard group %s, "+
+			"which is not a range of shards", latest.Epoch, group)
 	}
-	if ok && behind(latest.Epoch, last) {
+	lowest, highest, ok, err := e.Store.LatestCheckpointEpochsOfShards(ctx, group.Start, group.EndInclusive)
+	if err != nil {
+		return 0, fmt.Errorf("explorer: sync checkpoints: shard group %s: %w", group, err)
+	}
+	if ok && behind(latest.Epoch, highest) {
 		return 0, fmt.Errorf("explorer: sync checkpoints: %w: the latest checkpoint of shard group %s is "+
-			"of epoch %d, and epoch %d is recorded for shard %d; nothing written. The indexer is still "+
+			"of epoch %d, and epoch %d is recorded for a shard of it; nothing written. The indexer is still "+
 			"syncing, or the network was reset (then start from an empty database)",
-			ErrIndexerBehind, latest.ShardGroup, latest.Epoch, last, shard)
+			ErrIndexerBehind, group, latest.Epoch, highest)
 	}
 	recorded := 0
-	if ok && latest.Epoch > last+1 {
-		n, done, err := e.fillHistory(ctx, shard, last+1, latest.Epoch)
+	if ok && latest.Epoch > lowest && latest.Epoch-lowest > 1 {
+		n, done, err := e.fillHistory(ctx, group, lowest+1, latest.Epoch)
 		recorded += n
 		if err != nil || !done {
 			return recorded, err
 		}
 	}
-	inserted, err := e.recordCheckpoint(ctx, latest)
+	row, err := checkpointRow(latest)
+	if err != nil {
+		return recorded, err
+	}
+	inserted, err := e.recordCheckpoint(ctx, row)
 	if inserted {
 		recorded++
 	}
 	return recorded, err
 }
 
-// fillHistory records the checkpoints of the shard groups holding shard from epoch
-// from up to, not including, epoch upTo, reading GET /epoch-checkpoints page by page
-// in ascending epochs. done is false when it stopped at MaxCheckpointPagesPerGroup
-// pages before reaching upTo or the end of what the indexer holds.
-func (e *Explorer) fillHistory(ctx context.Context, shard uint32, from, upTo uint64) (recorded int, done bool, err error) {
-	next := from
-	limit := uint32(CheckpointPageSize)
-	for range MaxCheckpointPagesPerGroup {
-		fromEpoch := next
-		resp, err := e.Indexer.ListEpochCheckpoints(ctx, indexer.ListEpochCheckpointsRequest{
-			FromEpoch: &fromEpoch,
-			Limit:     &limit,
-			Shard:     &shard,
-		})
+// fillHistory records the checkpoints that held group's shards in the epochs from
+// from up to, not including, upTo, one window of epochs after another (see
+// readHistoryWindow). A window that cannot be read whole records nothing. One that
+// can is recorded in ascending epochs and, within an epoch, in shard order, so a
+// write that fails records nothing of a later epoch: the next pass, which goes on
+// from the oldest of the shards' latest recorded checkpoints, reads the epoch it
+// failed in again, unless each shard of the checkpoint that failed had a later one
+// recorded before. done is false when it stopped after MaxCheckpointPagesPerGroup
+// pages before reaching upTo.
+func (e *Explorer) fillHistory(ctx context.Context, group indexer.ShardGroup, from, upTo uint64) (recorded int, done bool, err error) {
+	pages := 0
+	for next := from; next < upTo; {
+		if pages >= MaxCheckpointPagesPerGroup {
+			log.Printf("explorer: sync checkpoints: shard group %s: recorded history up to epoch %d of %d; "+
+				"the next pass goes on", group, next-1, upTo)
+			return recorded, false, nil
+		}
+		rows, end, n, err := e.readHistoryWindow(ctx, group, next, upTo-1)
+		pages += n
 		if err != nil {
-			return recorded, false, fmt.Errorf("explorer: sync checkpoints: shard %d from epoch %d: %w", shard, fromEpoch, err)
+			return recorded, false, err
 		}
-		if len(resp.Checkpoints) > CheckpointPageSize {
-			return recorded, false, fmt.Errorf("explorer: sync checkpoints: shard %d from epoch %d: the indexer "+
-				"answered %d checkpoints to a request for at most %d", shard, fromEpoch, len(resp.Checkpoints), CheckpointPageSize)
-		}
-		for _, c := range resp.Checkpoints {
-			// The indexer lists a shard's checkpoints in ascending epochs, at most one
-			// per epoch (the one of the shard group holding the shard): anything else
-			// is an answer this pass must not record.
-			if c.Epoch < next || !c.ShardGroup.Contains(shard) {
-				return recorded, false, fmt.Errorf("explorer: sync checkpoints: shard %d from epoch %d: the "+
-					"indexer answered the checkpoint of epoch %d shard group %s, which is not the next one of "+
-					"the shard", shard, fromEpoch, c.Epoch, c.ShardGroup)
-			}
-			if c.Epoch >= upTo {
-				return recorded, true, nil
-			}
-			inserted, err := e.recordCheckpoint(ctx, c)
+		for _, row := range rows {
+			inserted, err := e.recordCheckpoint(ctx, row)
 			if inserted {
 				recorded++
 			}
 			if err != nil {
 				return recorded, false, err
 			}
-			next = c.Epoch + 1
 		}
-		if len(resp.Checkpoints) < CheckpointPageSize {
-			return recorded, true, nil // the indexer holds no more
-		}
+		next = end + 1
 	}
-	log.Printf("explorer: sync checkpoints: shard %d: recorded history up to epoch %d of %d; the next pass goes on",
-		shard, next-1, upTo)
-	return recorded, false, nil
+	return recorded, true, nil
 }
 
-// recordCheckpoint records c, first seen wins. A checkpoint recorded with other bytes
-// is ErrCheckpointChanged: the recorded one stays. An empty checkpoint is refused,
+// readHistoryWindow reads the checkpoints that held group's shards in the epochs from
+// from to end, which is last unless a page ends before it. A page of GET
+// /epoch-checkpoints lists the checkpoints of the shard groups holding one shard, in
+// ascending epochs and at most one per epoch, so it covers at least
+// CheckpointPageSize epochs. The window starts with group.Start's checkpoints from
+// from. Each one read whose shard group ends inside group asks for the checkpoints of
+// the next shard, from that epoch: each shard is read once, in ascending order, from
+// the first epoch it is asked for. Every epoch's shard groups read so cover the whole
+// group, unless the indexer lacks one. It returns the checkpoints, each once, in
+// ascending epochs and shard groups, and how many pages it read.
+func (e *Explorer) readHistoryWindow(ctx context.Context, group indexer.ShardGroup, from, last uint64) (rows []db.EpochCheckpoint, end uint64, pages int, err error) {
+	end = last
+	// first[i] is the first epoch from which shard group.Start+i is read: notAsked
+	// while no shard group read ends before it.
+	const notAsked = math.MaxUint64
+	first := make([]uint64, group.EndInclusive-group.Start+1)
+	for i := range first {
+		first[i] = notAsked
+	}
+	first[0] = from
+	read := map[db.CheckpointCursor]db.EpochCheckpoint{}
+	for i := range first {
+		if first[i] > end {
+			continue
+		}
+		shard := group.Start + uint32(i)
+		page, err := e.historyPage(ctx, shard, first[i])
+		pages++
+		if err != nil {
+			return nil, 0, pages, fmt.Errorf("explorer: sync checkpoints: shard group %s: %w", group, err)
+		}
+		if len(page) == CheckpointPageSize {
+			// A full page holds the shard's checkpoints only up to its last epoch.
+			end = min(end, page[len(page)-1].Epoch)
+		}
+		for _, c := range page {
+			if c.Epoch > end {
+				break
+			}
+			if c.ShardGroup.EndInclusive < group.EndInclusive {
+				// The shard group holds shard, so the next shard is one this loop has
+				// still to read.
+				next := c.ShardGroup.EndInclusive + 1 - group.Start
+				first[next] = min(first[next], c.Epoch)
+			}
+			row, err := checkpointRow(c)
+			if err != nil {
+				return nil, 0, pages, err
+			}
+			key := db.CheckpointCursor{Epoch: row.Epoch, ShardGroupStart: row.ShardGroupStart, ShardGroupEndInclusive: row.ShardGroupEndInclusive}
+			if seen, ok := read[key]; ok {
+				if !sameCheckpoint(seen, row) {
+					return nil, 0, pages, fmt.Errorf("explorer: sync checkpoints: shard group %s: the indexer "+
+						"answered two checkpoints of epoch %d shard group %s, sha256 %s and %s; nothing of "+
+						"epochs %d to %d is written", group, c.Epoch, c.ShardGroup, seen.CheckpointSHA256,
+						row.CheckpointSHA256, from, last)
+				}
+				continue
+			}
+			read[key] = row
+		}
+	}
+	rows = make([]db.EpochCheckpoint, 0, len(read))
+	for _, row := range read {
+		if row.Epoch <= end {
+			rows = append(rows, row)
+		}
+	}
+	slices.SortFunc(rows, func(a, b db.EpochCheckpoint) int {
+		return cmp.Or(
+			cmp.Compare(a.Epoch, b.Epoch),
+			cmp.Compare(a.ShardGroupStart, b.ShardGroupStart),
+			cmp.Compare(a.ShardGroupEndInclusive, b.ShardGroupEndInclusive),
+		)
+	})
+	return rows, end, pages, nil
+}
+
+// historyPage reads one page of the checkpoints of the shard groups holding shard,
+// from epoch from on, and checks it is what the indexer lists: at most
+// CheckpointPageSize checkpoints, in ascending epochs from from, at most one per
+// epoch, each of a shard group holding the shard. Anything else is an answer the
+// explorer must not record.
+func (e *Explorer) historyPage(ctx context.Context, shard uint32, from uint64) ([]indexer.EpochCheckpointEntry, error) {
+	fromEpoch, limit := from, uint32(CheckpointPageSize)
+	resp, err := e.Indexer.ListEpochCheckpoints(ctx, indexer.ListEpochCheckpointsRequest{
+		FromEpoch: &fromEpoch,
+		Limit:     &limit,
+		Shard:     &shard,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("shard %d from epoch %d: %w", shard, from, err)
+	}
+	if len(resp.Checkpoints) > CheckpointPageSize {
+		return nil, fmt.Errorf("shard %d from epoch %d: the indexer answered %d checkpoints to a request for "+
+			"at most %d", shard, from, len(resp.Checkpoints), CheckpointPageSize)
+	}
+	for i, c := range resp.Checkpoints {
+		if c.Epoch < from || (i > 0 && c.Epoch <= resp.Checkpoints[i-1].Epoch) || !c.ShardGroup.Contains(shard) {
+			return nil, fmt.Errorf("shard %d from epoch %d: the indexer answered the checkpoint of epoch %d "+
+				"shard group %s, which is not the next one of the shard", shard, from, c.Epoch, c.ShardGroup)
+		}
+	}
+	return resp.Checkpoints, nil
+}
+
+// checkpointRow is c as the explorer records it. An empty checkpoint is refused,
 // never hashed: upstream's CBOR encoding of a checkpoint is never empty.
-func (e *Explorer) recordCheckpoint(ctx context.Context, c indexer.EpochCheckpointEntry) (inserted bool, err error) {
+func checkpointRow(c indexer.EpochCheckpointEntry) (db.EpochCheckpoint, error) {
 	if len(c.Checkpoint) == 0 {
-		return false, fmt.Errorf("explorer: sync checkpoints: epoch %d shard group %s: empty checkpoint", c.Epoch, c.ShardGroup)
+		return db.EpochCheckpoint{}, fmt.Errorf("explorer: sync checkpoints: epoch %d shard group %s: empty checkpoint", c.Epoch, c.ShardGroup)
 	}
 	sum := sha256.Sum256(c.Checkpoint)
 	row := db.EpochCheckpoint{
@@ -417,14 +529,34 @@ func (e *Explorer) recordCheckpoint(ctx context.Context, c indexer.EpochCheckpoi
 		h := c.NextEpochValidatorSetHash.String()
 		row.NextEpochValidatorSetHash = &h
 	}
+	return row, nil
+}
+
+// sameCheckpoint reports whether a and b, two rows of one epoch and shard group, are
+// of the same checkpoint.
+func sameCheckpoint(a, b db.EpochCheckpoint) bool {
+	if (a.NextEpochValidatorSetHash == nil) != (b.NextEpochValidatorSetHash == nil) {
+		return false
+	}
+	if a.NextEpochValidatorSetHash != nil && *a.NextEpochValidatorSetHash != *b.NextEpochValidatorSetHash {
+		return false
+	}
+	return a.CheckpointSHA256 == b.CheckpointSHA256
+}
+
+// recordCheckpoint records row, first seen wins. A checkpoint recorded with other
+// bytes is ErrCheckpointChanged: the recorded one stays.
+func (e *Explorer) recordCheckpoint(ctx context.Context, row db.EpochCheckpoint) (inserted bool, err error) {
 	inserted, recorded, err := e.Store.InsertEpochCheckpoint(ctx, row)
 	if err != nil {
-		return false, fmt.Errorf("explorer: sync checkpoints: epoch %d shard group %s: %w", c.Epoch, c.ShardGroup, err)
+		return false, fmt.Errorf("explorer: sync checkpoints: epoch %d shard group %d-%d: %w",
+			row.Epoch, row.ShardGroupStart, row.ShardGroupEndInclusive, err)
 	}
 	if !inserted && recorded != row.CheckpointSHA256 {
-		return false, fmt.Errorf("explorer: sync checkpoints: %w: epoch %d shard group %s: recorded sha256 %s, "+
+		return false, fmt.Errorf("explorer: sync checkpoints: %w: epoch %d shard group %d-%d: recorded sha256 %s, "+
 			"served sha256 %s; the recorded one is kept. The indexer was reset or replaced, or the network "+
-			"was (then start from an empty database)", ErrCheckpointChanged, c.Epoch, c.ShardGroup, recorded, row.CheckpointSHA256)
+			"was (then start from an empty database)", ErrCheckpointChanged, row.Epoch, row.ShardGroupStart,
+			row.ShardGroupEndInclusive, recorded, row.CheckpointSHA256)
 	}
 	return inserted, nil
 }

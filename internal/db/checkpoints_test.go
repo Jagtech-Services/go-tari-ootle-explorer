@@ -282,14 +282,15 @@ func TestLatestEpochCheckpoints_WalksTheShards(t *testing.T) {
 	}
 }
 
-// TestLatestCheckpointEpochForShard: the latest epoch of a recorded checkpoint whose
-// shard group holds the shard, whatever the group's bounds, and none for a shard no
-// recorded group holds.
-func TestLatestCheckpointEpochForShard(t *testing.T) {
+// TestLatestCheckpointEpochsOfShards: over a range of shards, the lowest and the
+// highest of the shards' latest recorded epochs, whatever the bounds of the shard
+// groups that hold them. A shard no recorded group holds counts for neither, and a
+// range none of whose shards one holds has none.
+func TestLatestCheckpointEpochsOfShards(t *testing.T) {
 	database, ctx := migratedDB(t)
 
-	if epoch, ok, err := database.LatestCheckpointEpochForShard(ctx, 1); err != nil || ok {
-		t.Fatalf("nothing recorded: LatestCheckpointEpochForShard(1) = %d, %v, %v; want none", epoch, ok, err)
+	if lowest, highest, ok, err := database.LatestCheckpointEpochsOfShards(ctx, 1, 256); err != nil || ok {
+		t.Fatalf("nothing recorded: LatestCheckpointEpochsOfShards(1, 256) = %d, %d, %v, %v; want none", lowest, highest, ok, err)
 	}
 
 	insertAll(ctx, t, database,
@@ -299,30 +300,37 @@ func TestLatestCheckpointEpochForShard(t *testing.T) {
 		cp(1093, 1, 64), cp(1093, 65, 128),
 	)
 	cases := []struct {
-		shard uint32
-		want  uint64
-		ok    bool
+		start, end      uint32
+		lowest, highest uint64
+		ok              bool
 	}{
-		{shard: 0, ok: false},
-		{shard: 1, want: 1093, ok: true},
-		{shard: 64, want: 1093, ok: true},
-		{shard: 65, want: 1093, ok: true},
-		{shard: 128, want: 1093, ok: true},
-		{shard: 129, want: 1091, ok: true},
-		{shard: 256, want: 1091, ok: true},
-		{shard: 257, ok: false},
+		{start: 0, end: 0, ok: false},
+		{start: 1, end: 1, lowest: 1093, highest: 1093, ok: true},
+		{start: 1, end: 128, lowest: 1093, highest: 1093, ok: true},
+		{start: 64, end: 65, lowest: 1093, highest: 1093, ok: true},
+		{start: 129, end: 256, lowest: 1091, highest: 1091, ok: true},
+		{start: 128, end: 129, lowest: 1091, highest: 1093, ok: true},
+		{start: 1, end: 256, lowest: 1091, highest: 1093, ok: true},
+		// Shard 0 has none: it does not lower the others' 1093.
+		{start: 0, end: 128, lowest: 1093, highest: 1093, ok: true},
+		{start: 0, end: 256, lowest: 1091, highest: 1093, ok: true},
 	}
 	for _, tc := range cases {
-		epoch, ok, err := database.LatestCheckpointEpochForShard(ctx, tc.shard)
-		if err != nil || ok != tc.ok || epoch != tc.want {
-			t.Errorf("LatestCheckpointEpochForShard(%d) = %d, %v, %v; want %d, %v", tc.shard, epoch, ok, err, tc.want, tc.ok)
+		lowest, highest, ok, err := database.LatestCheckpointEpochsOfShards(ctx, tc.start, tc.end)
+		if err != nil || ok != tc.ok || lowest != tc.lowest || highest != tc.highest {
+			t.Errorf("LatestCheckpointEpochsOfShards(%d, %d) = %d, %d, %v, %v; want %d, %d, %v",
+				tc.start, tc.end, lowest, highest, ok, err, tc.lowest, tc.highest, tc.ok)
 		}
 	}
 
 	// The global group 0-256 holds shard 0.
 	insertAll(ctx, t, database, cp(5, 0, 256))
-	if epoch, ok, err := database.LatestCheckpointEpochForShard(ctx, 0); err != nil || !ok || epoch != 5 {
-		t.Errorf("LatestCheckpointEpochForShard(0) = %d, %v, %v; want 5", epoch, ok, err)
+	if lowest, highest, ok, err := database.LatestCheckpointEpochsOfShards(ctx, 0, 256); err != nil || !ok || lowest != 5 || highest != 1093 {
+		t.Errorf("LatestCheckpointEpochsOfShards(0, 256) = %d, %d, %v, %v; want 5, 1093", lowest, highest, ok, err)
+	}
+
+	if _, _, _, err := database.LatestCheckpointEpochsOfShards(ctx, 2, 1); err == nil {
+		t.Error("LatestCheckpointEpochsOfShards(2, 1): want an error")
 	}
 }
 

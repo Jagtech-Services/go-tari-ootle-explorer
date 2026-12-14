@@ -75,8 +75,8 @@ func TestDryRunStore_RecordsNothing(t *testing.T) {
 	if _, ok, err := s.MaxValidatorEpoch(ctx); ok || err != nil {
 		t.Errorf("MaxValidatorEpoch() = %v, %v; want none", ok, err)
 	}
-	if _, ok, err := s.LatestCheckpointEpochForShard(ctx, 1); ok || err != nil {
-		t.Errorf("LatestCheckpointEpochForShard() = %v, %v; want none", ok, err)
+	if _, _, ok, err := s.LatestCheckpointEpochsOfShards(ctx, 1, 256); ok || err != nil {
+		t.Errorf("LatestCheckpointEpochsOfShards() = %v, %v; want none", ok, err)
 	}
 	sha := strings.Repeat("ab", 32)
 	inserted, recorded, err := s.InsertEpochCheckpoint(ctx, db.EpochCheckpoint{Epoch: 1092, ShardGroupStart: 1, ShardGroupEndInclusive: 128, CheckpointSHA256: sha})

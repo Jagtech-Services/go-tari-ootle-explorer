@@ -71,22 +71,34 @@ func (d *DB) InsertEpochCheckpoint(ctx context.Context, c EpochCheckpoint) (inse
 	return false, recordedSHA256, nil
 }
 
-// LatestCheckpointEpochForShard returns the latest epoch of a recorded checkpoint
-// whose shard group holds shard, and false when no recorded checkpoint holds it.
-func (d *DB) LatestCheckpointEpochForShard(ctx context.Context, shard uint32) (epoch uint64, ok bool, err error) {
+// LatestCheckpointEpochsOfShards looks at the shards start..end that a recorded
+// checkpoint holds and, for each, at the latest epoch of a recorded checkpoint whose
+// shard group holds it. It returns the lowest and the highest of those epochs, and
+// false when no recorded checkpoint holds any of the shards.
+func (d *DB) LatestCheckpointEpochsOfShards(ctx context.Context, start, end uint32) (lowest, highest uint64, ok bool, err error) {
+	if start > end {
+		return 0, 0, false, fmt.Errorf("db: latest checkpoint epochs of shards %d-%d: the first shard is after the last", start, end)
+	}
+	var low, high *uint64
 	err = d.Pool.QueryRow(ctx, `
-		SELECT epoch FROM epoch_checkpoints
-		WHERE shard_group_start <= $1 AND shard_group_end_inclusive >= $1
-		ORDER BY epoch DESC
-		LIMIT 1
-	`, shard).Scan(&epoch)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return 0, false, nil
-	}
+		SELECT MIN(latest), MAX(latest) FROM (
+			SELECT (SELECT c.epoch FROM epoch_checkpoints c
+			         WHERE c.shard_group_start <= s AND c.shard_group_end_inclusive >= s
+			         ORDER BY c.epoch DESC
+			         LIMIT 1) AS latest
+			  FROM generate_series($1::integer, $2::integer) AS s
+		) per_shard
+	`, start, end).Scan(&low, &high)
 	if err != nil {
-		return 0, false, fmt.Errorf("db: latest checkpoint epoch of shard %d: %w", shard, err)
+		return 0, 0, false, fmt.Errorf("db: latest checkpoint epochs of shards %d-%d: %w", start, end, err)
 	}
-	return epoch, true, nil
+	switch {
+	case low == nil && high == nil:
+		return 0, 0, false, nil
+	case low == nil || high == nil:
+		return 0, 0, false, fmt.Errorf("db: latest checkpoint epochs of shards %d-%d: the database answered one bound without the other", start, end)
+	}
+	return *low, *high, true, nil
 }
 
 const epochCheckpointColumns = `epoch, shard_group_start, shard_group_end_inclusive, checkpoint_sha256, next_epoch_validator_set_hash, first_seen_at`

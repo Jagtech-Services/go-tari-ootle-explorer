@@ -174,8 +174,8 @@ func (dryRunStore) InsertEpochCheckpoint(_ context.Context, c db.EpochCheckpoint
 	return true, c.CheckpointSHA256, nil
 }
 
-func (dryRunStore) LatestCheckpointEpochForShard(context.Context, uint32) (uint64, bool, error) {
-	return 0, false, nil
+func (dryRunStore) LatestCheckpointEpochsOfShards(context.Context, uint32, uint32) (uint64, uint64, bool, error) {
+	return 0, 0, false, nil
 }
 
 func (dryRunStore) UpsertTemplateRegistryEntry(_ context.Context, t db.TemplateRegistryEntry) error {
