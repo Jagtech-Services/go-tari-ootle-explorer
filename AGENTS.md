@@ -109,6 +109,9 @@ answer is worse than none. These follow go-tari-grpc-lib's own rules for its Oot
   and warns when it is not the release the library reads, without calling that a check.
 - `internal/libfixture` — test helper: a package's `testdata/v057` copies of go-tari-grpc-lib's
   fixtures must match the pinned library byte for byte.
+- `internal/dbtest` — test helper: `Reset` drops every table the migrations create, so a
+  Postgres test starts from an empty database. A migration that adds a table must add it to
+  `dbtest.Tables`; `internal/db`'s tests fail until it does.
 - `internal/indexerclient` — REST client for the `tari_indexer` API surface above. Model on
   `go-tari-explorer/internal/nodeclient`'s multi-host-with-failover pattern if multiple indexer
   instances are ever configured, but v1 can be single-endpoint per network.
@@ -202,6 +205,9 @@ four; catch failures locally first.
   fallback. This is a hard standing rule for this ecosystem, not a style preference.
 - Schema in `internal/db/migrations` is intentionally minimal-viable (v1) — extend it
   incrementally as real features need new columns/tables, don't front-load speculative schema.
+  `epoch_checkpoints` (0005) keeps what the indexer's JSON serves for each shard group's
+  checkpoint, plus the explorer's SHA-256 of the served CBOR; the CBOR itself is not decoded,
+  and a recorded checkpoint is never overwritten.
 
 ## Don't
 

@@ -11,6 +11,8 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	pgquery "github.com/pganalyze/pg_query_go/v5"
+
+	"github.com/Jagtech-Services/go-tari-ootle-explorer/internal/dbtest"
 )
 
 // TestMigrationsParseAsValidPostgresSQL is the "dry parse" validation this package's
@@ -86,7 +88,7 @@ func TestMigrate_AppliesCleanlyAgainstRealPostgres(t *testing.T) {
 
 	// Start from a clean slate so this test is repeatable against a persistent dev
 	// Postgres instance, not just a throwaway one.
-	if _, err := database.Pool.Exec(ctx, `DROP TABLE IF EXISTS schema_migrations, ootle_blocks, validators, burn_claims, template_registry CASCADE`); err != nil {
+	if err := dbtest.Reset(ctx, database.Pool); err != nil {
 		t.Fatalf("cleanup before test: %v", err)
 	}
 
@@ -94,7 +96,7 @@ func TestMigrate_AppliesCleanlyAgainstRealPostgres(t *testing.T) {
 		t.Fatalf("Migrate() error = %v", err)
 	}
 
-	wantTables := []string{"ootle_blocks", "validators", "burn_claims", "template_registry"}
+	wantTables := []string{"ootle_blocks", "validators", "burn_claims", "template_registry", "epoch_checkpoints"}
 	for _, table := range wantTables {
 		var exists bool
 		err := database.Pool.QueryRow(ctx,
@@ -108,7 +110,7 @@ func TestMigrate_AppliesCleanlyAgainstRealPostgres(t *testing.T) {
 		}
 	}
 
-	for _, version := range []string{"0001_init", "0002_template_registry_correction", "0003_burn_claims_correction", "0004_template_registry_metadata_server_fields"} {
+	for _, version := range []string{"0001_init", "0002_template_registry_correction", "0003_burn_claims_correction", "0004_template_registry_metadata_server_fields", "0005_epoch_checkpoints"} {
 		var got string
 		if err := database.Pool.QueryRow(ctx, `SELECT version FROM schema_migrations WHERE version = $1`, version).Scan(&got); err != nil {
 			t.Fatalf("expected schema_migrations to record %s: %v", version, err)
@@ -153,7 +155,7 @@ func TestUpsertValidatorHealth_MergesWithoutClobberingOtherSourcesFields(t *test
 	}
 	defer database.Close()
 
-	if _, err := database.Pool.Exec(ctx, `DROP TABLE IF EXISTS schema_migrations, ootle_blocks, validators, burn_claims, template_registry CASCADE`); err != nil {
+	if err := dbtest.Reset(ctx, database.Pool); err != nil {
 		t.Fatalf("cleanup before test: %v", err)
 	}
 	if err := database.Migrate(ctx); err != nil {
@@ -487,7 +489,7 @@ func TestBurnClaimRowMethods_AgainstRealPostgres(t *testing.T) {
 	}
 	defer database.Close()
 
-	if _, err := database.Pool.Exec(ctx, `DROP TABLE IF EXISTS schema_migrations, ootle_blocks, validators, burn_claims, template_registry CASCADE`); err != nil {
+	if err := dbtest.Reset(ctx, database.Pool); err != nil {
 		t.Fatalf("cleanup before test: %v", err)
 	}
 	if err := database.Migrate(ctx); err != nil {
@@ -620,7 +622,7 @@ func TestUpsertTemplateRegistryMetadata_MergesWithoutClobberingOtherSourcesField
 	}
 	defer database.Close()
 
-	if _, err := database.Pool.Exec(ctx, `DROP TABLE IF EXISTS schema_migrations, ootle_blocks, validators, burn_claims, template_registry CASCADE`); err != nil {
+	if err := dbtest.Reset(ctx, database.Pool); err != nil {
 		t.Fatalf("cleanup before test: %v", err)
 	}
 	if err := database.Migrate(ctx); err != nil {

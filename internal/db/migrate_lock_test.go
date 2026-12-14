@@ -6,6 +6,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/Jagtech-Services/go-tari-ootle-explorer/internal/dbtest"
 )
 
 // connectOrSkip connects to the test Postgres (testDSN), skipping the test when there
@@ -66,7 +68,7 @@ func TestMigrate_ConcurrentStartsSerialize(t *testing.T) {
 
 	const starts = 6
 	for round := 0; round < 5; round++ {
-		if _, err := setup.Pool.Exec(ctx, `DROP TABLE IF EXISTS schema_migrations, ootle_blocks, validators, burn_claims, template_registry CASCADE`); err != nil {
+		if err := dbtest.Reset(ctx, setup.Pool); err != nil {
 			t.Fatalf("cleanup before round %d: %v", round, err)
 		}
 
@@ -151,7 +153,7 @@ func TestMigrate_ReleasesTheLock(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
-	if _, err := database.Pool.Exec(ctx, `DROP TABLE IF EXISTS schema_migrations, ootle_blocks, validators, burn_claims, template_registry CASCADE`); err != nil {
+	if err := dbtest.Reset(ctx, database.Pool); err != nil {
 		t.Fatalf("cleanup: %v", err)
 	}
 	if err := database.Migrate(ctx); err != nil {
@@ -168,7 +170,7 @@ func TestMigrate_ReleasesTheLock(t *testing.T) {
 	}
 	requireLockFree(ctx, t, "after a failed migration")
 
-	if _, err := database.Pool.Exec(ctx, `DROP TABLE IF EXISTS schema_migrations, ootle_blocks, validators, burn_claims, template_registry CASCADE`); err != nil {
+	if err := dbtest.Reset(ctx, database.Pool); err != nil {
 		t.Fatalf("cleanup: %v", err)
 	}
 }

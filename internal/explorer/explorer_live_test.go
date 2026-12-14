@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/Jagtech-Services/go-tari-ootle-explorer/internal/db"
+	"github.com/Jagtech-Services/go-tari-ootle-explorer/internal/dbtest"
 	"github.com/Jagtech-Services/go-tari-ootle-explorer/internal/indexerclient"
 )
 
@@ -46,7 +47,7 @@ func TestBackfill_AgainstLiveIndexerAndRealPostgres(t *testing.T) {
 
 	// Clean slate so this test is repeatable against a persistent dev Postgres
 	// instance, matching internal/db's own live-Postgres test convention.
-	if _, err := database.Pool.Exec(ctx, `DROP TABLE IF EXISTS schema_migrations, ootle_blocks, validators, burn_claims, template_registry CASCADE`); err != nil {
+	if err := dbtest.Reset(ctx, database.Pool); err != nil {
 		t.Fatalf("cleanup before test: %v", err)
 	}
 	if err := database.Migrate(ctx); err != nil {

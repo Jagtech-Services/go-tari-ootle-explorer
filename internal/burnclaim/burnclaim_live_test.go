@@ -16,6 +16,7 @@ import (
 	"google.golang.org/grpc/status"
 
 	"github.com/Jagtech-Services/go-tari-ootle-explorer/internal/db"
+	"github.com/Jagtech-Services/go-tari-ootle-explorer/internal/dbtest"
 )
 
 // TestScan_AgainstLiveL1AndLiveIndexerAndRealPostgres is the real end-to-end
@@ -97,7 +98,7 @@ func TestScan_AgainstLiveL1AndLiveIndexerAndRealPostgres(t *testing.T) {
 	}
 	defer database.Close()
 
-	if _, err := database.Pool.Exec(ctx, `DROP TABLE IF EXISTS schema_migrations, ootle_blocks, validators, burn_claims, template_registry CASCADE`); err != nil {
+	if err := dbtest.Reset(ctx, database.Pool); err != nil {
 		t.Fatalf("cleanup before test: %v", err)
 	}
 	if err := database.Migrate(ctx); err != nil {

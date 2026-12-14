@@ -9,6 +9,8 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+
+	"github.com/Jagtech-Services/go-tari-ootle-explorer/internal/dbtest"
 )
 
 // testDSN mirrors db_test.go's own DSN resolution (TEST_POSTGRES_DSN override, else
@@ -38,7 +40,7 @@ func connectForReadTests(t *testing.T) *DB {
 	}
 	t.Cleanup(database.Close)
 
-	if _, err := database.Pool.Exec(ctx, `DROP TABLE IF EXISTS schema_migrations, ootle_blocks, validators, burn_claims, template_registry CASCADE`); err != nil {
+	if err := dbtest.Reset(ctx, database.Pool); err != nil {
 		t.Fatalf("cleanup before test: %v", err)
 	}
 	if err := database.Migrate(ctx); err != nil {
