@@ -286,62 +286,76 @@ func TestFollow_RetriesOtherL1Failures(t *testing.T) {
 }
 
 // TestFollow_StartHeightIsTheFirstHeightScanned: -start-height N scans block N, the
-// height the banner says following starts at; 1 is a start height like any other.
+// height the banner says following starts at, and nothing below it; 1 is a start
+// height like any other. It runs with the default reorg window and with none: the
+// window reads again the heights below the cursor down to the start height, so with
+// it alone a cursor left at N rather than N-1 would still read block N.
 func TestFollow_StartHeightIsTheFirstHeightScanned(t *testing.T) {
-	for _, start := range []uint64{100, 1} {
-		l1 := tipAt(start + 5)
-		l1.blocks[start] = burnBlock(start, 0x64)
-		store := newFakeStore()
-		tr := New(l1, &fakeIndexer{answers: map[indexer.SubstateID]answer{}}, store, 100, 1000)
-		// A gate that fails for good ends Follow after its first scan.
-		tr.Gate = &fakeGate{err: fmt.Errorf("network check: %w", indexer.ErrNetworkMismatch)}
+	for _, window := range []uint64{DefaultReorgWindow, 0} {
+		for _, start := range []uint64{100, 1} {
+			l1 := tipAt(start + 5)
+			l1.blocks[start] = burnBlock(start, 0x64)
+			store := newFakeStore()
+			tr := New(l1, &fakeIndexer{answers: map[indexer.SubstateID]answer{}}, store, 100, 1000)
+			tr.ReorgWindow = window
+			// A gate that fails for good ends Follow after its first scan.
+			tr.Gate = &fakeGate{err: fmt.Errorf("network check: %w", indexer.ErrNetworkMismatch)}
 
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		err := tr.Follow(ctx, time.Hour, start)
-		cancel()
-		if !errors.Is(err, indexer.ErrNetworkMismatch) {
-			t.Fatalf("start %d: Follow returned %v, want the gate's failure after one tick", start, err)
-		}
-		if len(l1.calls) == 0 || l1.calls[0][0] != start {
-			t.Errorf("start %d: GetBlockByHeight calls %v, want the first to start at %d", start, l1.calls, start)
-		}
-		if len(store.pending) != 1 || store.pending[0].BurnHeight != start {
-			t.Errorf("start %d: pending = %v, want the burn in the start block", start, store.pending)
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			err := tr.Follow(ctx, time.Hour, start)
+			cancel()
+			if !errors.Is(err, indexer.ErrNetworkMismatch) {
+				t.Fatalf("window %d, start %d: Follow returned %v, want the gate's failure after one tick", window, start, err)
+			}
+			if len(l1.calls) == 0 || l1.calls[0][0] != start {
+				t.Errorf("window %d, start %d: GetBlockByHeight calls %v, want the first to start at %d", window, start, l1.calls, start)
+			}
+			if len(store.pending) != 1 || store.pending[0].BurnHeight != start {
+				t.Errorf("window %d, start %d: pending = %v, want the burn in the start block", window, start, store.pending)
+			}
 		}
 	}
 }
 
 // TestFollowTick_TipBelowTheCursorDoesNotMoveItBack: a host at genesis (tip 0) or
-// behind the others answers a tip below the cursor. Nothing is scanned and the cursor
-// stays, so the next tick scans on from it rather than from near the tip.
+// behind the others answers a tip below the cursor. Nothing is scanned, the reorg
+// window included, and the cursor stays, so the next tick scans on from it rather
+// than from near the tip.
 func TestFollowTick_TipBelowTheCursorDoesNotMoveItBack(t *testing.T) {
-	l1 := tipAt(100000)
-	l1.blocks[100200] = burnBlock(100200, 0x42)
-	store := newFakeStore()
-	tr := New(l1, &fakeIndexer{answers: map[indexer.SubstateID]answer{}}, store, 100, 1000)
-	tr.ReorgWindow = 0 // tested on its own
-	tr.setCursor(100000)
+	for _, window := range []uint64{0, DefaultReorgWindow} {
+		l1 := tipAt(100000)
+		l1.blocks[100200] = burnBlock(100200, 0x42)
+		store := newFakeStore()
+		tr := New(l1, &fakeIndexer{answers: map[indexer.SubstateID]answer{}}, store, 100, 1000)
+		tr.ReorgWindow = window
+		tr.setCursor(100000)
 
-	for _, tip := range []uint64{0, 99990} {
-		l1.tip = tipAt(tip).tip
+		for _, tip := range []uint64{0, 99990} {
+			l1.tip = tipAt(tip).tip
+			if err := tr.followTick(context.Background()); err != nil {
+				t.Fatalf("window %d, tip %d: followTick: %v", window, tip, err)
+			}
+			if !tr.haveCursor || tr.lastScannedHeight != 100000 || len(l1.calls) != 0 {
+				t.Fatalf("window %d, tip %d: cursor %d (set %t), GetBlockByHeight calls %v; want the cursor left at 100000 and nothing scanned",
+					window, tip, tr.lastScannedHeight, tr.haveCursor, l1.calls)
+			}
+		}
+
+		l1.tip = tipAt(100500).tip
 		if err := tr.followTick(context.Background()); err != nil {
-			t.Fatalf("tip %d: followTick: %v", tip, err)
+			t.Fatalf("window %d, tip 100500: followTick: %v", window, err)
 		}
-		if !tr.haveCursor || tr.lastScannedHeight != 100000 || len(l1.calls) != 0 {
-			t.Fatalf("tip %d: cursor %d (set %t), GetBlockByHeight calls %v; want the cursor left at 100000 and nothing scanned",
-				tip, tr.lastScannedHeight, tr.haveCursor, l1.calls)
+		// The window's heights up to 100000 in one batch, if any, then [100001,100500] in 5.
+		wantFirst, wantCalls := uint64(100001), 5
+		if window > 0 {
+			wantFirst, wantCalls = 100001-window, 6
 		}
-	}
-
-	l1.tip = tipAt(100500).tip
-	if err := tr.followTick(context.Background()); err != nil {
-		t.Fatalf("tip 100500: followTick: %v", err)
-	}
-	if len(l1.calls) != 5 || l1.calls[0][0] != 100001 {
-		t.Errorf("GetBlockByHeight calls start at %v (%d calls), want [100001,100500] in 5", l1.calls, len(l1.calls))
-	}
-	if len(store.pending) != 1 || store.pending[0].BurnHeight != 100200 || tr.lastScannedHeight != 100500 {
-		t.Errorf("pending = %v, cursor %d; want the burn at 100200 and the cursor at 100500", store.pending, tr.lastScannedHeight)
+		if len(l1.calls) != wantCalls || l1.calls[0][0] != wantFirst {
+			t.Errorf("window %d: GetBlockByHeight calls %v (%d calls), want %d calls from %d", window, l1.calls, len(l1.calls), wantCalls, wantFirst)
+		}
+		if len(store.pending) != 1 || store.pending[0].BurnHeight != 100200 || tr.lastScannedHeight != 100500 {
+			t.Errorf("window %d: pending = %v, cursor %d; want the burn at 100200 and the cursor at 100500", window, store.pending, tr.lastScannedHeight)
+		}
 	}
 }
 
