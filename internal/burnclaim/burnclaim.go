@@ -166,13 +166,16 @@ type Tracker struct {
 	// Follow stops. cmd/burnclaim sets it to the indexer's *netcheck.Check.
 	Gate NetworkGate
 
-	// lastScannedHeight is Follow's in-memory cursor: the highest L1 height Scan
-	// has already covered. Deliberately not persisted across process restarts,
-	// same "acceptable v1 tradeoff, every write is an idempotent upsert" rationale
-	// as internal/explorer's own catalogueCursor - a restarted Follow simply
-	// resumes from the current tip (see Follow's doc comment) rather than
-	// replaying history it may have already covered, or missing a gap.
+	// lastScannedHeight is Follow's in-memory cursor: the highest L1 height its scan
+	// has covered, or startHeight-1 before its first scan, when haveCursor is set.
+	// Without a cursor, Follow's first scan starts near the tip. The cursor only
+	// moves forward, and only past heights a scan has covered. Deliberately not
+	// persisted across process restarts, same "acceptable v1 tradeoff, every write
+	// is an idempotent upsert" rationale as internal/explorer's own
+	// catalogueCursor - a restarted Follow resumes from -start-height, or near the
+	// current tip (see Follow's doc comment).
 	lastScannedHeight uint64
+	haveCursor        bool
 
 	// stuckCheckIn counts the Follow claim passes left before one includes the
 	// stuck burns; 0 means the next one does.
@@ -240,10 +243,22 @@ func (t *Tracker) detectStuckNow(ctx context.Context, prefix string, notClaimed 
 		return nil
 	}
 	tip, err := t.L1.GetTipInfo(ctx)
-	if err != nil {
-		return fmt.Errorf("%s: get tip info for stuck detection: %w", prefix, err)
+	if err == nil {
+		var height uint64
+		if height, err = tipHeightOf(tip); err == nil {
+			return t.detectStuckAt(ctx, prefix, height, notClaimed)
+		}
 	}
-	return t.detectStuckAt(ctx, prefix, tip.GetMetadata().GetBestBlockHeight(), notClaimed)
+	return fmt.Errorf("%s: get tip info for stuck detection: %w", prefix, err)
+}
+
+// tipHeightOf returns the best block height tip reports. An answer without chain
+// metadata is an error, never height 0.
+func tipHeightOf(tip *tari_generated.TipInfoResponse) (uint64, error) {
+	if tip.GetMetadata() == nil {
+		return 0, errNoChainMetadata
+	}
+	return tip.GetMetadata().GetBestBlockHeight(), nil
 }
 
 // detectStuckAt runs DetectStuck at tipHeight and logs how many burns it marked.
@@ -261,19 +276,24 @@ func (t *Tracker) detectStuckAt(ctx context.Context, prefix string, tipHeight ui
 // Follow repeatedly scans new L1 blocks + checks pending claims + detects stuck
 // burns, every pollInterval, until ctx is cancelled or Gate fails for good.
 //
-// On its FIRST iteration only, if no starting height was ever established (a fresh
-// Tracker, or one constructed with startHeight 0), Follow begins scanning from
-// tip-ScanBatchSize+1 rather than from genesis or an arbitrary default - i.e. it
-// starts "following" from roughly now, not backfilling all of history. A real
-// historical backfill needs an explicit Scan(ctx, fromHeight, toHeight) call with a
-// deliberately chosen range instead (see cmd/burnclaim's -mode=scan) - Follow is the
-// ongoing-health-tracking mode, not a substitute for one.
+// startHeight, when not 0, is the first L1 height Follow scans. When it is 0, Follow's
+// first scan covers the ScanBatchSize heights up to the tip (from height 1 at most)
+// rather than starting from genesis or an arbitrary default - i.e. it starts
+// "following" from roughly now, not backfilling all of history; a tip of 0 is not
+// taken as a start. A real historical backfill needs an explicit Scan(ctx,
+// fromHeight, toHeight) call with a deliberately chosen range instead (see
+// cmd/burnclaim's -mode=scan) - Follow is the ongoing-health-tracking mode, not a
+// substitute for one. After its first scan, every scan starts after the highest
+// height scanned; a host whose tip is below it scans nothing and does not move it back.
 //
 // A tick's failure is logged and the next tick tries again, except a Gate failure
 // that netcheck.Retryable calls permanent: Follow then returns it, because the
 // indexer is no longer one this process may take claims from.
 func (t *Tracker) Follow(ctx context.Context, pollInterval time.Duration, startHeight uint64) error {
-	t.lastScannedHeight = startHeight
+	t.lastScannedHeight, t.haveCursor = 0, false
+	if startHeight > 0 {
+		t.setCursor(startHeight - 1)
+	}
 
 	for {
 		if err := ctx.Err(); err != nil {
@@ -309,24 +329,34 @@ type stopError struct{ err error }
 func (e *stopError) Error() string { return e.err.Error() }
 func (e *stopError) Unwrap() error { return e.err }
 
+// setCursor records that Follow's scan has covered every height up to h.
+func (t *Tracker) setCursor(h uint64) {
+	t.lastScannedHeight, t.haveCursor = h, true
+}
+
 // followTick runs a single Follow iteration: determine the current tip, scan
-// everything new since lastScannedHeight (or the last ScanBatchSize blocks if this is
-// the very first tick and no startHeight was configured), then, once Gate passes,
-// check claims and detect stuck burns against that same tip.
+// everything new since lastScannedHeight (or the last ScanBatchSize blocks if there
+// is no cursor yet), then, once Gate passes, check claims and detect stuck burns
+// against that same tip.
 func (t *Tracker) followTick(ctx context.Context) error {
 	tip, err := t.L1.GetTipInfo(ctx)
 	if err != nil {
 		return fmt.Errorf("burnclaim: follow: get tip info: %w", err)
 	}
-	tipHeight := tip.GetMetadata().GetBestBlockHeight()
+	tipHeight, err := tipHeightOf(tip)
+	if err != nil {
+		return fmt.Errorf("burnclaim: follow: get tip info: %w", err)
+	}
 
 	from := t.lastScannedHeight + 1
-	if t.lastScannedHeight == 0 {
+	if !t.haveCursor {
 		from = 1
 		if tipHeight > ScanBatchSize {
 			from = tipHeight - ScanBatchSize + 1
 		}
 	}
+	// from > tipHeight when the tip is not past the cursor (a host behind the
+	// others, or one at genesis): nothing is scanned, and the cursor stays.
 	if from <= tipHeight {
 		found, err := t.scanRange(ctx, from, tipHeight)
 		if err != nil {
@@ -335,8 +365,8 @@ func (t *Tracker) followTick(ctx context.Context) error {
 		if found > 0 {
 			log.Printf("burnclaim: follow: found %d new burn(s) in L1 height range [%d,%d]", found, from, tipHeight)
 		}
+		t.setCursor(tipHeight)
 	}
-	t.lastScannedHeight = tipHeight
 
 	if t.Gate != nil {
 		if err := t.Gate.Recheck(ctx); err != nil {

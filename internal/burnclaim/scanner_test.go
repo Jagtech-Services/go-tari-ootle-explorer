@@ -308,7 +308,7 @@ func TestFollowTick_ShortBatchDoesNotMoveTheCursor(t *testing.T) {
 	l1.blocks[220] = burnBlock(220, 0x22)
 	store := newFakeStore()
 	tr := New(l1, &fakeIndexer{answers: map[indexer.SubstateID]answer{}}, store, 100, 1000)
-	tr.lastScannedHeight = 150
+	tr.setCursor(150)
 
 	if err := tr.followTick(context.Background()); !errors.Is(err, errBadBlockBatch) {
 		t.Fatalf("followTick() error = %v, want a bad batch", err)

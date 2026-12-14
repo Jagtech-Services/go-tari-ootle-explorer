@@ -61,7 +61,7 @@ func main() {
 	mode := flag.String("mode", "follow", `Mode: "scan" (one-shot walk of -from-height..-to-height) or "follow" (keeps polling)`)
 	fromHeight := flag.Uint64("from-height", 0, `-mode=scan: first L1 height to scan (inclusive, required)`)
 	toHeight := flag.Uint64("to-height", 0, `-mode=scan: last L1 height to scan (inclusive, required)`)
-	startHeight := flag.Uint64("start-height", 0, `-mode=follow: L1 height to start following from (0 = start near the current tip - see internal/burnclaim.Tracker.Follow's doc comment)`)
+	startHeight := flag.Uint64("start-height", 0, `-mode=follow: first L1 height to scan (inclusive; 0 = start near the current tip - see internal/burnclaim.Tracker.Follow's doc comment)`)
 	pollInterval := flag.Duration("poll-interval", 30*time.Second, "Follow mode: how often to re-scan/re-check/re-detect-stuck")
 	l1CallTimeout := flag.Duration("l1-call-timeout", burnclaim.DefaultL1CallTimeout, "How long one L1 host gets to answer GetTipInfo, or the GetVersion of its network check, before it counts as failed and the next host is asked")
 	l1BlocksTimeout := flag.Duration("l1-blocks-timeout", burnclaim.DefaultL1BlocksTimeout, fmt.Sprintf("How long one L1 host gets to send one GetBlocks batch of up to %d blocks before it counts as failed and the next host is asked", burnclaim.ScanBatchSize))

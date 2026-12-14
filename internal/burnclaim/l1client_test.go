@@ -32,10 +32,12 @@ const testL1Network = ootle.Esmeralda
 type fakeBaseNodeServer struct {
 	tari_generated.UnimplementedBaseNodeServer
 
+	// tip is GetTipInfo's answer; nil answers height 0, with chain metadata as a base
+	// node always sends. Set before the server starts.
 	tip    *tari_generated.TipInfoResponse
 	blocks map[uint64]*tari_generated.Block // keyed by height; GetBlocks leaves out the rest, as a node does
 	extra  []*tari_generated.Block          // GetBlocks sends these after the blocks asked for
-	fail   bool                             // GetTipInfo and GetBlocks fail; GetVersion still answers
+	fail   bool                             // GetTipInfo and GetBlocks fail; GetVersion still answers. Change it while serving with setFail
 	// hangs names the methods that never answer, as a wedged node's: they wait until
 	// the call's context ends. GetBlocks sends the first block asked for before it
 	// stalls. Set before the server starts.
@@ -67,6 +69,19 @@ func (f *fakeBaseNodeServer) reportNetwork(v uint32) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.network = &v
+}
+
+func (f *fakeBaseNodeServer) setFail(fail bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.fail = fail
+}
+
+// state returns tip and fail.
+func (f *fakeBaseNodeServer) state() (*tari_generated.TipInfoResponse, bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.tip, f.fail
 }
 
 func (f *fakeBaseNodeServer) failVersion(err error) {
@@ -107,18 +122,19 @@ func (f *fakeBaseNodeServer) GetTipInfo(ctx context.Context, _ *tari_generated.E
 	if err := f.hang(ctx, "GetTipInfo"); err != nil {
 		return nil, err
 	}
-	if f.fail {
+	tip, fail := f.state()
+	if fail {
 		return nil, context.DeadlineExceeded
 	}
-	if f.tip != nil {
-		return f.tip, nil
+	if tip != nil {
+		return tip, nil
 	}
-	return &tari_generated.TipInfoResponse{}, nil
+	return &tari_generated.TipInfoResponse{Metadata: &tari_generated.MetaData{}}, nil
 }
 
 func (f *fakeBaseNodeServer) GetBlocks(req *tari_generated.GetBlocksRequest, stream tari_generated.BaseNode_GetBlocksServer) error {
 	f.count("GetBlocks")
-	if f.fail {
+	if _, fail := f.state(); fail {
 		return context.DeadlineExceeded
 	}
 	if f.hangs["GetBlocks"] {
@@ -781,5 +797,28 @@ func TestNoteTimeout(t *testing.T) {
 		if noted := got != nil && strings.Contains(got.Error(), "no answer within 5s"); noted != c.noted {
 			t.Errorf("%s: noteTimeout = %v, noted %t, want %t", c.name, got, noted, c.noted)
 		}
+	}
+}
+
+// TestGetTipInfo_AnswerWithoutMetadataFailsOver: a tip answer without chain metadata
+// is that host's failure, never height 0, and the next host is asked.
+func TestGetTipInfo_AnswerWithoutMetadataFailsOver(t *testing.T) {
+	empty := &fakeBaseNodeServer{tip: &tari_generated.TipInfoResponse{}}
+	working := &fakeBaseNodeServer{tip: &tari_generated.TipInfoResponse{
+		Metadata: &tari_generated.MetaData{BestBlockHeight: 777},
+	}}
+	client := startFakeServers(t, empty, working)
+
+	tip, err := client.GetTipInfo(context.Background())
+	if err != nil || tip.GetMetadata().GetBestBlockHeight() != 777 {
+		t.Fatalf("GetTipInfo = %v, %v; want l1[1]'s tip 777", tip, err)
+	}
+	if n := empty.called("GetTipInfo"); n != 1 {
+		t.Errorf("l1[0] asked %d time(s), want once", n)
+	}
+
+	alone := startFakeServers(t, empty)
+	if tip, err := alone.GetTipInfo(context.Background()); !errors.Is(err, errNoChainMetadata) || !strings.Contains(err.Error(), "l1[0]: ") || tip != nil {
+		t.Fatalf("GetTipInfo through l1[0] alone = %v, %v; want l1[0]'s answer without metadata refused", tip, err)
 	}
 }

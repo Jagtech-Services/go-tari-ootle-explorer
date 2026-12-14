@@ -412,12 +412,26 @@ func (e hostErrors) Error() string {
 func (e hostErrors) Unwrap() []error { return e }
 
 // GetTipInfo wraps the GetTipInfo GRPC call with failover across configured hosts -
-// used by stuck-detection to learn the current L1 chain tip height.
+// used by stuck-detection to learn the current L1 chain tip height. An answer without
+// chain metadata is that host's failure, and the next host is asked: it says nothing
+// about the tip, and must not be read as height 0.
 func (c *GRPCClient) GetTipInfo(ctx context.Context) (*tari_generated.TipInfoResponse, error) {
 	return withFailover(c, ctx, c.callTimeout(), func(ctx context.Context, client tari_generated.BaseNodeClient) (*tari_generated.TipInfoResponse, error) {
-		return client.GetTipInfo(ctx, &tari_generated.Empty{})
+		resp, err := client.GetTipInfo(ctx, &tari_generated.Empty{})
+		if err != nil {
+			return nil, err
+		}
+		if resp.GetMetadata() == nil {
+			return nil, errNoChainMetadata
+		}
+		return resp, nil
 	})
 }
+
+// errNoChainMetadata is the error for a GetTipInfo answer without chain metadata. A
+// base node always sets it (get_tip_info,
+// applications/minotari_node/src/grpc/base_node_grpc_server.rs).
+var errNoChainMetadata = errors.New("burnclaim: the L1 tip info has no chain metadata")
 
 // GetBlocksMaxHeights is the most heights a base node serves in one GetBlocks call:
 // it drops the rest without an error (GET_BLOCKS_MAX_HEIGHTS,

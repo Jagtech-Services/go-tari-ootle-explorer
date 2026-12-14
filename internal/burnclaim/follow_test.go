@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/Jagtech-Services/go-tari-grpc-lib/v3/ootle/indexer"
+	"github.com/Jagtech-Services/go-tari-grpc-lib/v3/tari_generated"
 
 	"github.com/Jagtech-Services/go-tari-ootle-explorer/internal/db"
 )
@@ -36,7 +37,7 @@ func overdueTracker(a *answer) (*Tracker, *fakeStore, *fakeIndexer) {
 		idx.answers[tombstoneOf(commitment("aa"))] = *a
 	}
 	tr := New(tipAt(100000), idx, store, 100, 1000)
-	tr.lastScannedHeight = 100000 // nothing new to scan
+	tr.setCursor(100000) // nothing new to scan
 	return tr, store, idx
 }
 
@@ -130,7 +131,7 @@ func TestFollowTick_RechecksStuckEveryTenthPass(t *testing.T) {
 	store.stuck["tx-stuck"] = true
 	idx := &fakeIndexer{answers: map[indexer.SubstateID]answer{}}
 	tr := New(tipAt(100000), idx, store, 100, 1000)
-	tr.lastScannedHeight = 100000
+	tr.setCursor(100000)
 
 	var stuckTicks []int
 	for tick := 1; tick <= 2*StuckRecheckEvery+1; tick++ {
@@ -162,7 +163,7 @@ func TestFollowTick_StuckRecheckRepeatsUntilAPassCompletes(t *testing.T) {
 	store.stuck["tx-stuck"] = true
 	idx := &fakeIndexer{answers: map[indexer.SubstateID]answer{tombstoneOf(commitment("aa")): {err: routeNotFound}}}
 	tr := New(tipAt(100000), idx, store, 100, 1000)
-	tr.lastScannedHeight = 100000
+	tr.setCursor(100000)
 
 	if err := tr.followTick(context.Background()); err != nil {
 		t.Fatalf("tick 1: %v", err)
@@ -182,7 +183,7 @@ func TestFollowTick_StuckRecheckRepeatsUntilAPassCompletes(t *testing.T) {
 
 func TestFollowTick_GateFailureChecksNoClaims(t *testing.T) {
 	tr, store, idx := overdueTracker(nil)
-	tr.lastScannedHeight = 99990 // ten new heights to scan
+	tr.setCursor(99990) // ten new heights to scan
 	gate := &fakeGate{err: fmt.Errorf("network check: indexer: GET /info: %w",
 		&indexer.StatusError{StatusCode: http.StatusServiceUnavailable})}
 	tr.Gate = gate
@@ -281,5 +282,133 @@ func TestFollow_RetriesOtherL1Failures(t *testing.T) {
 	defer cancel()
 	if err := tr.Follow(ctx, 5*time.Millisecond, 100000); !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("Follow returned %v, want it to run until the context ended", err)
+	}
+}
+
+// TestFollow_StartHeightIsTheFirstHeightScanned: -start-height N scans block N, the
+// height the banner says following starts at; 1 is a start height like any other.
+func TestFollow_StartHeightIsTheFirstHeightScanned(t *testing.T) {
+	for _, start := range []uint64{100, 1} {
+		l1 := tipAt(start + 5)
+		l1.blocks[start] = burnBlock(start, 0x64)
+		store := newFakeStore()
+		tr := New(l1, &fakeIndexer{answers: map[indexer.SubstateID]answer{}}, store, 100, 1000)
+		// A gate that fails for good ends Follow after its first scan.
+		tr.Gate = &fakeGate{err: fmt.Errorf("network check: %w", indexer.ErrNetworkMismatch)}
+
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		err := tr.Follow(ctx, time.Hour, start)
+		cancel()
+		if !errors.Is(err, indexer.ErrNetworkMismatch) {
+			t.Fatalf("start %d: Follow returned %v, want the gate's failure after one tick", start, err)
+		}
+		if len(l1.calls) == 0 || l1.calls[0][0] != start {
+			t.Errorf("start %d: GetBlockByHeight calls %v, want the first to start at %d", start, l1.calls, start)
+		}
+		if len(store.pending) != 1 || store.pending[0].BurnHeight != start {
+			t.Errorf("start %d: pending = %v, want the burn in the start block", start, store.pending)
+		}
+	}
+}
+
+// TestFollowTick_TipBelowTheCursorDoesNotMoveItBack: a host at genesis (tip 0) or
+// behind the others answers a tip below the cursor. Nothing is scanned and the cursor
+// stays, so the next tick scans on from it rather than from near the tip.
+func TestFollowTick_TipBelowTheCursorDoesNotMoveItBack(t *testing.T) {
+	l1 := tipAt(100000)
+	l1.blocks[100200] = burnBlock(100200, 0x42)
+	store := newFakeStore()
+	tr := New(l1, &fakeIndexer{answers: map[indexer.SubstateID]answer{}}, store, 100, 1000)
+	tr.setCursor(100000)
+
+	for _, tip := range []uint64{0, 99990} {
+		l1.tip = tipAt(tip).tip
+		if err := tr.followTick(context.Background()); err != nil {
+			t.Fatalf("tip %d: followTick: %v", tip, err)
+		}
+		if !tr.haveCursor || tr.lastScannedHeight != 100000 || len(l1.calls) != 0 {
+			t.Fatalf("tip %d: cursor %d (set %t), GetBlockByHeight calls %v; want the cursor left at 100000 and nothing scanned",
+				tip, tr.lastScannedHeight, tr.haveCursor, l1.calls)
+		}
+	}
+
+	l1.tip = tipAt(100500).tip
+	if err := tr.followTick(context.Background()); err != nil {
+		t.Fatalf("tip 100500: followTick: %v", err)
+	}
+	if len(l1.calls) != 5 || l1.calls[0][0] != 100001 {
+		t.Errorf("GetBlockByHeight calls start at %v (%d calls), want [100001,100500] in 5", l1.calls, len(l1.calls))
+	}
+	if len(store.pending) != 1 || store.pending[0].BurnHeight != 100200 || tr.lastScannedHeight != 100500 {
+		t.Errorf("pending = %v, cursor %d; want the burn at 100200 and the cursor at 100500", store.pending, tr.lastScannedHeight)
+	}
+}
+
+// TestFollowTick_TipWithoutMetadataIsAnError: a tip answer without chain metadata is
+// a failed tick, not height 0: nothing is scanned or checked, and the cursor stays.
+func TestFollowTick_TipWithoutMetadataIsAnError(t *testing.T) {
+	tr, store, idx := overdueTracker(nil)
+	l1 := tr.L1.(*fakeL1Client)
+	l1.tip = &tari_generated.TipInfoResponse{}
+
+	err := tr.followTick(context.Background())
+	if !errors.Is(err, errNoChainMetadata) {
+		t.Fatalf("followTick error = %v, want errNoChainMetadata", err)
+	}
+	if tr.lastScannedHeight != 100000 || len(l1.calls) != 0 || len(idx.calls) != 0 || store.stuck["overdue"] {
+		t.Errorf("cursor %d, scans %v, lookups %v, stuck %v; want nothing done", tr.lastScannedHeight, l1.calls, idx.calls, store.stuck)
+	}
+}
+
+// TestScan_TipWithoutMetadataIsAnError: stuck detection needs the tip, and a tip
+// answer without chain metadata is an error, not height 0.
+func TestScan_TipWithoutMetadataIsAnError(t *testing.T) {
+	tr, store, _ := overdueTracker(nil)
+	tr.L1.(*fakeL1Client).tip = &tari_generated.TipInfoResponse{}
+
+	_, err := tr.Scan(context.Background(), 1, 0)
+	if !errors.Is(err, errNoChainMetadata) || !strings.Contains(err.Error(), "get tip info for stuck detection") {
+		t.Fatalf("Scan error = %v, want the tip answer without metadata", err)
+	}
+	if store.stuck["overdue"] {
+		t.Error("marked stuck without a tip")
+	}
+}
+
+// TestFollowTick_HostAtGenesisBetweenFailovers runs the case through the real L1
+// client: l1[0] fails once, so l1[1], a node still at genesis, answers tip 0; then
+// l1[1] fails and l1[0] answers. The heights between the cursor and l1[0]'s tip are
+// all scanned, and the burn among them is recorded.
+func TestFollowTick_HostAtGenesisBetweenFailovers(t *testing.T) {
+	var heights []uint64
+	for h := uint64(100001); h <= 100500; h++ {
+		heights = append(heights, h)
+	}
+	synced := &fakeBaseNodeServer{tip: tipAt(100500).tip, blocks: blocksAt(heights...), fail: true}
+	synced.blocks[100200] = burnBlock(100200, 0x42)
+	atGenesis := &fakeBaseNodeServer{} // answers tip 0
+	client := startFakeServers(t, synced, atGenesis)
+	store := newFakeStore()
+	tr := New(client, &fakeIndexer{answers: map[indexer.SubstateID]answer{}}, store, 100, 1000)
+	tr.setCursor(100000)
+
+	if err := tr.followTick(context.Background()); err != nil {
+		t.Fatalf("tick 1: %v", err)
+	}
+	if atGenesis.called("GetTipInfo") != 1 || tr.lastScannedHeight != 100000 {
+		t.Fatalf("tick 1: l1[1] asked %d time(s), cursor %d; want l1[1]'s tip 0 to leave the cursor at 100000",
+			atGenesis.called("GetTipInfo"), tr.lastScannedHeight)
+	}
+
+	atGenesis.setFail(true)
+	synced.setFail(false)
+	if err := tr.followTick(context.Background()); err != nil {
+		t.Fatalf("tick 2: %v", err)
+	}
+	if n := synced.called("GetBlocks"); n != 5 {
+		t.Errorf("tick 2: l1[0] served %d GetBlocks batch(es), want 5 for [100001,100500]", n)
+	}
+	if len(store.pending) != 1 || store.pending[0].BurnHeight != 100200 || tr.lastScannedHeight != 100500 {
+		t.Errorf("pending = %v, cursor %d; want the burn at 100200 and the cursor at 100500", store.pending, tr.lastScannedHeight)
 	}
 }
