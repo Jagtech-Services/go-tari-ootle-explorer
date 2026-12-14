@@ -18,7 +18,10 @@
 //     for why a fresh Follow starts near the current tip rather than backfilling
 //     history (use "scan" first for that).
 //
-// Log lines never contain the indexer's URL, the L1 hosts or the Postgres DSN.
+// Log lines never quote the indexer's URL, a configured L1 host target or the
+// Postgres DSN: L1 hosts are named by label (l1[0], ...). An L1 gRPC error that is
+// logged can still name the address gRPC dialled (a host and port) or the host name it
+// looked up, as AGENTS.md allows.
 package main
 
 import (
