@@ -507,8 +507,9 @@ components:
             pending - no claim seen yet. claimed - the indexer served the
             burn's claim tombstone, verified unless burnclaim runs with
             -accept-unverified-claims. stuck - older than the network's
-            base_layer_confirmations plus the configured margin, and the
-            indexer last answered that no claim tombstone exists; stuck burns
+            base_layer_confirmations plus the configured margin, the
+            indexer last answered that no claim tombstone exists, and the L1
+            block at burn_height still held the burn's kernel; stuck burns
             are rechecked and become claimed once the claim appears, on the
             same terms as claimed (so, behind an indexer that does not verify
             proofs and without -accept-unverified-claims, a stuck burn stays

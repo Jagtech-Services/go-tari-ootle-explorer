@@ -337,13 +337,14 @@ func (e *BurnConflictError) Unwrap() error { return ErrBurnConflict }
 
 // InsertPendingBurnClaim inserts a single newly-observed L1 burn as a 'pending' row,
 // keyed on l1_burn_tx_hash (the burn kernel's hash - see migration 0003's comment).
-// Recording the same burn again (the same kernel and commitment) is a no-op rather
-// than an error: internal/burnclaim's L1 scanner re-scans overlapping height ranges
-// across Follow ticks by design (see that package's doc comment), so re-observing
-// the same real burn is an expected, frequent event, not a bug. A burn whose kernel
-// or commitment is recorded with another commitment or kernel (both are UNIQUE), or
-// whose kernel and commitment are recorded at another L1 height, is not recorded, and
-// the error is a *BurnConflictError (see ErrBurnConflict).
+// Recording the same burn again (the same kernel, commitment and height) is a no-op
+// rather than an error: internal/burnclaim's L1 scanner reads the last ReorgWindow
+// heights again on every Follow tick, so that a block a reorg replaced is read (see
+// Tracker.ReorgWindow), and a one-shot Scan may cover heights read before, so
+// re-observing the same real burn is an expected, frequent event, not a bug. A burn
+// whose kernel or commitment is recorded with another commitment or kernel (both are
+// UNIQUE), or whose kernel and commitment are recorded at another L1 height, is not
+// recorded, and the error is a *BurnConflictError (see ErrBurnConflict).
 func (d *DB) InsertPendingBurnClaim(ctx context.Context, b BurnClaim) error {
 	tag, err := d.Pool.Exec(ctx, `
 		INSERT INTO burn_claims (l1_burn_tx_hash, commitment, burn_height, status)

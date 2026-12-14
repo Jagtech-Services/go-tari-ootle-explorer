@@ -27,16 +27,16 @@ func (g *fakeGate) Recheck(context.Context) error {
 }
 
 // overdueTracker returns a Tracker following an L1 tip at height 100000 with one
-// pending burn mined at height 1000, far past its stuck threshold (1100), whose
-// claim tombstone lookup gets a.
+// pending burn mined at height 1000 (kernel kOverdue, which block 1000 still holds),
+// far past its stuck threshold (1100), whose claim tombstone lookup gets a.
 func overdueTracker(a *answer) (*Tracker, *fakeStore, *fakeIndexer) {
 	store := newFakeStore()
-	store.pending = []db.BurnClaim{pendingBurn("overdue", commitment("aa"), 1000)}
+	store.pending = []db.BurnClaim{pendingBurn(kOverdue, commitment("aa"), 1000)}
 	idx := &fakeIndexer{answers: map[indexer.SubstateID]answer{}}
 	if a != nil {
 		idx.answers[tombstoneOf(commitment("aa"))] = *a
 	}
-	tr := New(tipAt(100000), idx, store, 100, 1000)
+	tr := New(holding(tipAt(100000), store.pending...), idx, store, 100, 1000)
 	tr.setCursor(100000) // nothing new to scan
 	return tr, store, idx
 }
@@ -50,7 +50,7 @@ func TestFollowTick_RouteNotFoundMarksNothingStuck(t *testing.T) {
 	if len(idx.calls) != 1 {
 		t.Errorf("looked up %v, want the overdue burn once", idx.calls)
 	}
-	if store.stuck["overdue"] || store.claimed[commitment("aa")] {
+	if store.stuck[kOverdue] || store.claimed[commitment("aa")] {
 		t.Errorf("stuck = %v, claimed = %v; a 404 without the indexer's body must change nothing", store.stuck, store.claimed)
 	}
 }
@@ -61,7 +61,7 @@ func TestFollowTick_HandlerNotFoundMarksOverdueStuck(t *testing.T) {
 	if err := tr.followTick(context.Background()); err != nil {
 		t.Fatalf("followTick: %v", err)
 	}
-	if !store.stuck["overdue"] {
+	if !store.stuck[kOverdue] {
 		t.Error("an overdue burn the indexer found unclaimed was not marked stuck")
 	}
 }
@@ -76,7 +76,7 @@ func TestScan_RouteNotFoundMarksNothingStuck(t *testing.T) {
 	if found != 0 {
 		t.Errorf("found = %d, want 0", found)
 	}
-	if store.stuck["overdue"] {
+	if store.stuck[kOverdue] {
 		t.Error("a 404 without the indexer's body marked a burn stuck")
 	}
 }
@@ -87,7 +87,7 @@ func TestScan_HandlerNotFoundMarksOverdueStuck(t *testing.T) {
 	if _, err := tr.Scan(context.Background(), 1, 0); err != nil {
 		t.Fatalf("Scan: %v", err)
 	}
-	if !store.stuck["overdue"] {
+	if !store.stuck[kOverdue] {
 		t.Error("an overdue burn the indexer found unclaimed was not marked stuck")
 	}
 }
@@ -100,7 +100,7 @@ func TestScan_TipErrorIsReturned(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "get tip info for stuck detection") {
 		t.Fatalf("Scan error = %v, want the tip error", err)
 	}
-	if store.stuck["overdue"] {
+	if store.stuck[kOverdue] {
 		t.Error("marked stuck without a tip")
 	}
 }
@@ -196,7 +196,7 @@ func TestFollowTick_GateFailureChecksNoClaims(t *testing.T) {
 	if errors.As(err, &stop) {
 		t.Errorf("a retryable gate failure must not stop Follow: %v", err)
 	}
-	if gate.calls != 1 || len(idx.calls) != 0 || store.stuck["overdue"] {
+	if gate.calls != 1 || len(idx.calls) != 0 || store.stuck[kOverdue] {
 		t.Errorf("gate calls %d, lookups %v, stuck %v; want no claim check", gate.calls, idx.calls, store.stuck)
 	}
 	if tr.lastScannedHeight != 100000 {
@@ -212,7 +212,7 @@ func TestFollowTick_GatePassesThenClaimsAreChecked(t *testing.T) {
 	if err := tr.followTick(context.Background()); err != nil {
 		t.Fatalf("followTick: %v", err)
 	}
-	if gate.calls != 1 || len(idx.calls) != 1 || !store.stuck["overdue"] {
+	if gate.calls != 1 || len(idx.calls) != 1 || !store.stuck[kOverdue] {
 		t.Errorf("gate calls %d, lookups %v, stuck %v; want the claim check run", gate.calls, idx.calls, store.stuck)
 	}
 }
@@ -230,7 +230,7 @@ func TestFollow_StopsWhenTheGateFailsForGood(t *testing.T) {
 	if ctx.Err() != nil {
 		t.Fatal("Follow ran until the context ended instead of stopping")
 	}
-	if len(idx.calls) != 0 || store.stuck["overdue"] {
+	if len(idx.calls) != 0 || store.stuck[kOverdue] {
 		t.Errorf("lookups %v, stuck %v; want nothing checked", idx.calls, store.stuck)
 	}
 }
@@ -269,7 +269,7 @@ func TestFollow_StopsOnAnL1HostOfAnotherNetwork(t *testing.T) {
 	if ctx.Err() != nil {
 		t.Fatal("Follow ran until the context ended instead of stopping")
 	}
-	if len(idx.calls) != 0 || store.stuck["overdue"] {
+	if len(idx.calls) != 0 || store.stuck[kOverdue] {
 		t.Errorf("lookups %v, stuck %v; want nothing checked", idx.calls, store.stuck)
 	}
 }
@@ -319,6 +319,7 @@ func TestFollowTick_TipBelowTheCursorDoesNotMoveItBack(t *testing.T) {
 	l1.blocks[100200] = burnBlock(100200, 0x42)
 	store := newFakeStore()
 	tr := New(l1, &fakeIndexer{answers: map[indexer.SubstateID]answer{}}, store, 100, 1000)
+	tr.ReorgWindow = 0 // tested on its own
 	tr.setCursor(100000)
 
 	for _, tip := range []uint64{0, 99990} {
@@ -355,7 +356,7 @@ func TestFollowTick_TipWithoutMetadataIsAnError(t *testing.T) {
 	if !errors.Is(err, errNoChainMetadata) {
 		t.Fatalf("followTick error = %v, want errNoChainMetadata", err)
 	}
-	if tr.lastScannedHeight != 100000 || len(l1.calls) != 0 || len(idx.calls) != 0 || store.stuck["overdue"] {
+	if tr.lastScannedHeight != 100000 || len(l1.calls) != 0 || len(idx.calls) != 0 || store.stuck[kOverdue] {
 		t.Errorf("cursor %d, scans %v, lookups %v, stuck %v; want nothing done", tr.lastScannedHeight, l1.calls, idx.calls, store.stuck)
 	}
 }
@@ -370,7 +371,7 @@ func TestScan_TipWithoutMetadataIsAnError(t *testing.T) {
 	if !errors.Is(err, errNoChainMetadata) || !strings.Contains(err.Error(), "get tip info for stuck detection") {
 		t.Fatalf("Scan error = %v, want the tip answer without metadata", err)
 	}
-	if store.stuck["overdue"] {
+	if store.stuck[kOverdue] {
 		t.Error("marked stuck without a tip")
 	}
 }
@@ -390,6 +391,7 @@ func TestFollowTick_HostAtGenesisBetweenFailovers(t *testing.T) {
 	client := startFakeServers(t, synced, atGenesis)
 	store := newFakeStore()
 	tr := New(client, &fakeIndexer{answers: map[indexer.SubstateID]answer{}}, store, 100, 1000)
+	tr.ReorgWindow = 0 // tested on its own
 	tr.setCursor(100000)
 
 	if err := tr.followTick(context.Background()); err != nil {
@@ -410,5 +412,86 @@ func TestFollowTick_HostAtGenesisBetweenFailovers(t *testing.T) {
 	}
 	if len(store.pending) != 1 || store.pending[0].BurnHeight != 100200 || tr.lastScannedHeight != 100500 {
 		t.Errorf("pending = %v, cursor %d; want the burn at 100200 and the cursor at 100500", store.pending, tr.lastScannedHeight)
+	}
+}
+
+// TestFollowTick_ReorgWindowRecordsABurnInAReplacedBlock: a reorg replaces block 100,
+// already scanned, with one holding another burn. Whether the tip has moved on or
+// not, the next tick reads block 100 again and records that burn.
+func TestFollowTick_ReorgWindowRecordsABurnInAReplacedBlock(t *testing.T) {
+	for _, tipAfter := range []uint64{101, 100} {
+		l1 := tipAt(100)
+		l1.blocks[100] = burnBlock(100, 0xb1)
+		store := newFakeStore()
+		tr := New(l1, &fakeIndexer{answers: map[indexer.SubstateID]answer{}}, store, 100, 1000)
+		tr.setCursor(99)
+
+		if err := tr.followTick(context.Background()); err != nil {
+			t.Fatalf("tip %d: tick 1: %v", tipAfter, err)
+		}
+		if len(store.pending) != 1 || store.pending[0].L1BurnTxHash != "b1" {
+			t.Fatalf("tip %d: pending after tick 1 = %v, want the burn b1", tipAfter, store.pending)
+		}
+
+		l1.blocks[100] = burnBlock(100, 0xb2)
+		l1.tip = tipAt(tipAfter).tip
+		if err := tr.followTick(context.Background()); err != nil {
+			t.Fatalf("tip %d: tick 2: %v", tipAfter, err)
+		}
+		if len(store.pending) != 2 || store.pending[1].L1BurnTxHash != "b2" || store.pending[1].BurnHeight != 100 {
+			t.Errorf("tip %d: pending after tick 2 = %v, want the burn b2 of the block that replaced 100", tipAfter, store.pending)
+		}
+	}
+}
+
+// TestFollowTick_ReorgWindowBounds: each tick scans the new heights and the
+// ReorgWindow heights below them again, never below where Follow began; a window of
+// 0 scans only new heights.
+func TestFollowTick_ReorgWindowBounds(t *testing.T) {
+	l1 := tipAt(105)
+	tr := New(l1, &fakeIndexer{answers: map[indexer.SubstateID]answer{}}, newFakeStore(), 100, 1000)
+	tr.setCursor(99) // as Follow(..., 100) begins
+	tr.scanFloor = 100
+
+	ranges := func() string {
+		var out []string
+		for _, c := range l1.calls {
+			out = append(out, fmt.Sprintf("[%d,%d]", c[0], c[len(c)-1]))
+		}
+		l1.calls = nil
+		return strings.Join(out, " ")
+	}
+	for _, step := range []struct {
+		tip    uint64
+		window uint64
+		want   string
+	}{
+		{105, 20, "[100,105]"},           // the first scan starts at the start height
+		{130, 20, "[100,105] [106,130]"}, // the window stops at the start height
+		{130, 20, "[111,130]"},           // an unchanged tip: the window alone
+		{131, 0, "[131,131]"},            // no window
+	} {
+		l1.tip = tipAt(step.tip).tip
+		tr.ReorgWindow = step.window
+		if err := tr.followTick(context.Background()); err != nil {
+			t.Fatalf("tip %d: %v", step.tip, err)
+		}
+		if got := ranges(); got != step.want || tr.lastScannedHeight != step.tip {
+			t.Errorf("tip %d, window %d: scanned %s, cursor %d; want %s and %d", step.tip, step.window, got, tr.lastScannedHeight, step.want, step.tip)
+		}
+	}
+}
+
+// TestFollowTick_DroppedBurnIsNotMarkedStuck: an overdue burn the indexer finds
+// unclaimed, but whose block no longer holds its kernel after a reorg, stays pending.
+func TestFollowTick_DroppedBurnIsNotMarkedStuck(t *testing.T) {
+	tr, store, idx := overdueTracker(nil)
+	tr.L1.(*fakeL1Client).blocks[1000].Body.Kernels = nil
+
+	if err := tr.followTick(context.Background()); err != nil {
+		t.Fatalf("followTick: %v", err)
+	}
+	if len(idx.calls) != 1 || store.stuck[kOverdue] || store.statusOf(store.pending[0]) != "pending" {
+		t.Errorf("lookups %v, stuck %v; want the burn looked up and left pending", idx.calls, store.stuck)
 	}
 }

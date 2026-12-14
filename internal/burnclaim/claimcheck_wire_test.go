@@ -289,25 +289,25 @@ func TestCheckClaims_V057Wire_RateLimited(t *testing.T) {
 func TestScan_V057Wire_StuckOnlyWhenTheIndexerSaysNotClaimed(t *testing.T) {
 	store := newFakeStore()
 	store.pending = []db.BurnClaim{
-		pendingBurn("overdue-unclaimed", commitment("aa"), 1000),
-		pendingBurn("overdue-unknown", commitment("bb"), 1000),
-		pendingBurn("fresh-unclaimed", commitment("cc"), 99990),
+		pendingBurn(kOverdue, commitment("aa"), 1000),          // unclaimed
+		pendingBurn(kOverdueUnchecked, commitment("bb"), 1000), // its lookup fails
+		pendingBurn(kFresh, commitment("cc"), 99990),           // unclaimed
 	}
 	_, client := newWireIndexer(t, map[string]reply{
 		tombstonePath(commitment("bb")): handlerError(http.StatusServiceUnavailable, "Indexer is still syncing. Please try again later."),
 	})
-	tr := New(tipAt(100000), client, store, 100, 1000)
+	tr := New(holding(tipAt(100000), store.pending...), client, store, 100, 1000)
 
 	if _, err := tr.Scan(context.Background(), 1, 0); err != nil {
 		t.Fatalf("Scan: %v", err)
 	}
-	if !store.stuck["overdue-unclaimed"] {
+	if !store.stuck[kOverdue] {
 		t.Error("the overdue burn the indexer found unclaimed was not marked stuck")
 	}
-	if store.stuck["overdue-unknown"] {
+	if store.stuck[kOverdueUnchecked] {
 		t.Error("the overdue burn whose lookup failed was marked stuck")
 	}
-	if store.stuck["fresh-unclaimed"] {
+	if store.stuck[kFresh] {
 		t.Error("a burn within its threshold was marked stuck")
 	}
 }

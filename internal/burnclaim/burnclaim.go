@@ -7,6 +7,11 @@
 //     a burn, per claim-burn.mdx and aggregate_body_chain_validator.rs's
 //     check_total_burned/validate_burn_commitment_not_in_db, both read directly
 //     during this dispatch), recording each as a new 'pending' burn_claims row.
+//     Follow scans the heights past its cursor, and with them the ReorgWindow
+//     heights below it again, so a burn in a block that a reorg that shallow
+//     replaced is recorded; a burn seen again is a no-op, and one that conflicts
+//     with a recorded burn is handled as resolveConflict says. A deeper reorg needs
+//     a Scan over its range.
 //     GRPCClient uses an L1 host only once its GetVersion answer names the network
 //     burnclaim runs on, and fails every call with ErrWrongNetwork once a host names
 //     another; Follow stops on it.
@@ -25,7 +30,9 @@
 //     has just found it unclaimed - not the instant it has no claim, since
 //     claim-burn.mdx is explicit that a burn genuinely cannot be claimed until
 //     validators have scanned its block, lagged by that same real constant, and not
-//     when the check could not tell. 'stuck' is an alert, not a final state: stuck
+//     when the check could not tell - AND the L1 block at its height, read again,
+//     still holds its kernel, so a burn a reorg has dropped is not flagged. 'stuck'
+//     is an alert, not a final state: stuck
 //     burns are rechecked and marked claimed once their claim appears, on the same
 //     terms as a pending burn (see Tracker.AcceptUnverifiedClaims).
 //
@@ -93,6 +100,14 @@ const ScanBatchSize = 100
 // client (indexer.WithDefaultTimeout); it is the old client's 15 seconds.
 const IndexerTimeout = 15 * time.Second
 
+// DefaultReorgWindow is Tracker.ReorgWindow's default: how many L1 heights below the
+// highest it has scanned each Follow tick scans again. Reorgs a few blocks deep are
+// common on Tari L1, and Follow scans right up to the tip, so a block it has read can
+// be replaced by one holding another burn; 20 heights is far deeper than those reorgs
+// and costs one GetBlocks batch of 20 blocks per tick. A deeper reorg is not seen:
+// scan its range with Scan (-mode=scan).
+const DefaultReorgWindow = 20
+
 // StuckRecheckEvery is how often Follow's claim check includes the burns already
 // marked stuck: on its first pass and on every StuckRecheckEvery-th pass after one
 // that included them and completed. A stuck burn can still be claimed; checking it
@@ -150,6 +165,11 @@ type Tracker struct {
 	// pending burn is allowed before DetectStuck flags it - see StuckThreshold.
 	ExtraStuckBlocks uint64
 
+	// ReorgWindow is how many L1 heights below the highest it has scanned each Follow
+	// tick scans again, never below where that Follow began; 0 scans only new
+	// heights. New sets it to DefaultReorgWindow.
+	ReorgWindow uint64
+
 	// AcceptUnverifiedClaims marks a burn claimed when the indexer serves its claim
 	// tombstone without having verified it against the committee, as an indexer that
 	// does not verify substate proofs always does. Unset, such a burn stays as it is
@@ -177,6 +197,9 @@ type Tracker struct {
 	// current tip (see Follow's doc comment).
 	lastScannedHeight uint64
 	haveCursor        bool
+	// scanFloor is the first height this Follow scanned or starts at: the reorg
+	// window never reaches below it. 0 is read as 1.
+	scanFloor uint64
 
 	// stuckCheckIn counts the Follow claim passes left before one includes the
 	// stuck burns; 0 means the next one does.
@@ -217,6 +240,7 @@ func New(l1 L1Client, indexer IndexerClient, store Store, confirmationLag, extra
 		Store:            store,
 		ConfirmationLag:  confirmationLag,
 		ExtraStuckBlocks: extraStuckBlocks,
+		ReorgWindow:      DefaultReorgWindow,
 	}
 }
 
@@ -283,13 +307,10 @@ func tipHeightOf(tip *tari_generated.TipInfoResponse) (uint64, error) {
 // detectStuckAt runs DetectStuck at tipHeight and logs how many burns it marked.
 func (t *Tracker) detectStuckAt(ctx context.Context, prefix string, tipHeight uint64, notClaimed map[string]bool) error {
 	marked, err := t.DetectStuck(ctx, tipHeight, notClaimed)
-	if err != nil {
-		return err
-	}
 	if marked > 0 {
 		log.Printf("%s: marked %d burn(s) stuck (tip height %d)", prefix, marked, tipHeight)
 	}
-	return nil
+	return err
 }
 
 // Follow repeatedly scans new L1 blocks + checks pending claims + detects stuck
@@ -302,16 +323,20 @@ func (t *Tracker) detectStuckAt(ctx context.Context, prefix string, tipHeight ui
 // taken as a start. A real historical backfill needs an explicit Scan(ctx,
 // fromHeight, toHeight) call with a deliberately chosen range instead (see
 // cmd/burnclaim's -mode=scan) - Follow is the ongoing-health-tracking mode, not a
-// substitute for one. After its first scan, every scan starts after the highest
-// height scanned; a host whose tip is below it scans nothing and does not move it back.
+// substitute for one. After its first scan, every tick scans the heights past the
+// highest it has scanned, up to the tip, and the ReorgWindow heights below that
+// again (never below its first height), so a block a reorg has replaced is read;
+// a host whose tip is below the highest height scanned scans nothing and does not
+// move it back.
 //
 // A tick's failure is logged and the next tick tries again, except a Gate failure
 // that netcheck.Retryable calls permanent: Follow then returns it, because the
 // indexer is no longer one this process may take claims from.
 func (t *Tracker) Follow(ctx context.Context, pollInterval time.Duration, startHeight uint64) error {
-	t.lastScannedHeight, t.haveCursor = 0, false
+	t.lastScannedHeight, t.haveCursor, t.scanFloor = 0, false, 0
 	if startHeight > 0 {
 		t.setCursor(startHeight - 1)
+		t.scanFloor = startHeight
 	}
 
 	for {
@@ -353,10 +378,31 @@ func (t *Tracker) setCursor(h uint64) {
 	t.lastScannedHeight, t.haveCursor = h, true
 }
 
+// followRange returns the heights a follow scan at tipHeight covers: from from, and
+// new from newFrom (the first height past the cursor). Without a cursor, both are the
+// first of the last ScanBatchSize heights up to the tip. With one, from is ReorgWindow
+// heights below newFrom, but not below scanFloor.
+func (t *Tracker) followRange(tipHeight uint64) (from, newFrom uint64) {
+	if !t.haveCursor {
+		from = 1
+		if tipHeight > ScanBatchSize {
+			from = tipHeight - ScanBatchSize + 1
+		}
+		return from, from
+	}
+	newFrom = t.lastScannedHeight + 1
+	floor := max(t.scanFloor, 1)
+	from = min(floor, newFrom)
+	if newFrom > floor && newFrom-floor > t.ReorgWindow {
+		from = newFrom - t.ReorgWindow
+	}
+	return from, newFrom
+}
+
 // followTick runs a single Follow iteration: determine the current tip, scan
 // everything new since lastScannedHeight (or the last ScanBatchSize blocks if there
-// is no cursor yet), then, once Gate passes, check claims and detect stuck burns
-// against that same tip.
+// is no cursor yet) and the reorg window below it, then, once Gate passes, check
+// claims and detect stuck burns against that same tip.
 func (t *Tracker) followTick(ctx context.Context) error {
 	tip, err := t.L1.GetTipInfo(ctx)
 	if err != nil {
@@ -367,24 +413,31 @@ func (t *Tracker) followTick(ctx context.Context) error {
 		return fmt.Errorf("burnclaim: follow: get tip info: %w", err)
 	}
 
-	from := t.lastScannedHeight + 1
-	if !t.haveCursor {
-		from = 1
-		if tipHeight > ScanBatchSize {
-			from = tipHeight - ScanBatchSize + 1
+	// A tip below the cursor (a host behind the others, or one at genesis) scans
+	// nothing, and the cursor stays.
+	if !t.haveCursor || tipHeight >= t.lastScannedHeight {
+		from, newFrom := t.followRange(tipHeight)
+		if from < newFrom {
+			// The reorg window: heights scanned before, whose blocks a reorg may
+			// have replaced. A burn seen again there is a no-op.
+			to := min(newFrom-1, tipHeight)
+			if _, err := t.scanRange(ctx, from, to); err != nil {
+				return fmt.Errorf("burnclaim: follow: scan range [%d,%d] again: %w", from, to, err)
+			}
 		}
-	}
-	// from > tipHeight when the tip is not past the cursor (a host behind the
-	// others, or one at genesis): nothing is scanned, and the cursor stays.
-	if from <= tipHeight {
-		found, err := t.scanRange(ctx, from, tipHeight)
-		if err != nil {
-			return fmt.Errorf("burnclaim: follow: scan range [%d,%d]: %w", from, tipHeight, err)
+		if newFrom <= tipHeight {
+			found, err := t.scanRange(ctx, newFrom, tipHeight)
+			if err != nil {
+				return fmt.Errorf("burnclaim: follow: scan range [%d,%d]: %w", newFrom, tipHeight, err)
+			}
+			if found > 0 {
+				log.Printf("burnclaim: follow: found %d new burn(s) in L1 height range [%d,%d]", found, newFrom, tipHeight)
+			}
+			if !t.haveCursor {
+				t.scanFloor = newFrom
+			}
+			t.setCursor(tipHeight)
 		}
-		if found > 0 {
-			log.Printf("burnclaim: follow: found %d new burn(s) in L1 height range [%d,%d]", found, from, tipHeight)
-		}
-		t.setCursor(tipHeight)
 	}
 
 	if t.Gate != nil {

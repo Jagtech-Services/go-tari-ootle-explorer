@@ -63,6 +63,7 @@ func main() {
 	toHeight := flag.Uint64("to-height", 0, `-mode=scan: last L1 height to scan (inclusive, required)`)
 	startHeight := flag.Uint64("start-height", 0, `-mode=follow: first L1 height to scan (inclusive; 0 = start near the current tip - see internal/burnclaim.Tracker.Follow's doc comment)`)
 	pollInterval := flag.Duration("poll-interval", 30*time.Second, "Follow mode: how often to re-scan/re-check/re-detect-stuck")
+	reorgWindow := flag.Uint64("reorg-window", burnclaim.DefaultReorgWindow, "Follow mode: L1 heights below the highest scanned that every tick scans again, so a burn in a block a reorg replaced is recorded (0 = only new heights; a deeper reorg needs -mode=scan over its range)")
 	l1CallTimeout := flag.Duration("l1-call-timeout", burnclaim.DefaultL1CallTimeout, "How long one L1 host gets to answer GetTipInfo, or the GetVersion of its network check, before it counts as failed and the next host is asked")
 	l1BlocksTimeout := flag.Duration("l1-blocks-timeout", burnclaim.DefaultL1BlocksTimeout, fmt.Sprintf("How long one L1 host gets to send one GetBlocks batch of up to %d blocks before it counts as failed and the next host is asked", burnclaim.ScanBatchSize))
 	dryRun := flag.Bool("dry-run", false, "Scan/check/detect against the real L1+indexer but log what would be upserted, without connecting to or writing into Postgres")
@@ -123,6 +124,7 @@ func main() {
 		toHeight:               *toHeight,
 		startHeight:            *startHeight,
 		pollInterval:           *pollInterval,
+		reorgWindow:            *reorgWindow,
 		dryRun:                 *dryRun,
 		acceptUnverifiedClaims: *acceptUnverified,
 	}
@@ -185,6 +187,7 @@ func main() {
 
 	tracker := burnclaim.New(l1, idx, store, lag, *extraStuckBlocks)
 	tracker.AcceptUnverifiedClaims = *acceptUnverified
+	tracker.ReorgWindow = *reorgWindow
 
 	switch *mode {
 	case "scan":
@@ -255,6 +258,7 @@ type settings struct {
 	fromHeight, toHeight   uint64
 	startHeight            uint64
 	pollInterval           time.Duration
+	reorgWindow            uint64
 	dryRun                 bool
 	acceptUnverifiedClaims bool
 }
@@ -274,6 +278,11 @@ func banner(cfg *config.Config, s settings) string {
 			start = fmt.Sprintf("at L1 height %d", s.startHeight)
 		}
 		fmt.Fprintf(&b, "; following from %s every %s", start, s.pollInterval)
+		if s.reorgWindow > 0 {
+			fmt.Fprintf(&b, ", scanning the last %d L1 height(s) again each time for reorgs", s.reorgWindow)
+		} else {
+			b.WriteString(", without scanning any height again for reorgs (-reorg-window 0)")
+		}
 	}
 	fmt.Fprintf(&b, "; stuck after confirmation lag %d + extra %d = %d blocks",
 		s.confirmationLag, s.extraStuckBlocks, burnclaim.StuckThreshold(s.confirmationLag, s.extraStuckBlocks))

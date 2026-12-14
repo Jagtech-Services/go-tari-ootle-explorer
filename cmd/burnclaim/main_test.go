@@ -78,6 +78,12 @@ func TestBanner_Modes(t *testing.T) {
 	if got := banner(cfg, settings{mode: "follow", startHeight: 42, pollInterval: time.Minute}); !strings.Contains(got, "following from at L1 height 42 every 1m0s") {
 		t.Errorf("follow banner with a start height = %q", got)
 	}
+	if got := banner(cfg, settings{mode: "follow", pollInterval: time.Minute, reorgWindow: 20}); !strings.Contains(got, "every 1m0s, scanning the last 20 L1 height(s) again each time for reorgs") {
+		t.Errorf("follow banner with a reorg window = %q", got)
+	}
+	if got := banner(cfg, settings{mode: "follow", pollInterval: time.Minute}); !strings.Contains(got, "every 1m0s, without scanning any height again for reorgs (-reorg-window 0)") {
+		t.Errorf("follow banner without a reorg window = %q", got)
+	}
 }
 
 func TestResolveConfirmationLag(t *testing.T) {

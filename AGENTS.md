@@ -141,7 +141,10 @@ answer is worse than none. These follow go-tari-grpc-lib's own rules for its Oot
   each `GetBlocks` batch), and a host that misses it has failed like any other.
   An answer to `GetBlocks` that is not exactly the blocks asked for
   is that host's failure (a node behind the tip leaves out what it lacks, without an error):
-  the next host is asked, and the scan never moves past a height it has not seen. One valid
+  the next host is asked, and the follow cursor never moves past a height whose block was not
+  read. A block read once can still be replaced by a reorg, so each follow tick also reads
+  again the `-reorg-window` heights (default 20) below the newest it has read; a deeper reorg
+  needs `-mode=scan` over its range. One valid
   chain never holds a burn commitment twice (consensus rejects it), so a burn that conflicts
   with a recorded one (its commitment under another kernel, its kernel with another
   commitment, or the same burn at another height) means a reorg, L1 hosts on different forks
@@ -154,8 +157,10 @@ answer is worse than none. These follow go-tari-grpc-lib's own rules for its Oot
   only a claim creates) exists. A burn is marked claimed only when the indexer serves the
   tombstone verified (or `-accept-unverified-claims` is set), and "stuck" only when it is older
   than its network's `base_layer_confirmations` plus a configurable margin AND the indexer's
-  own 404 says no tombstone exists; an error, a timeout or an unreadable answer changes
-  nothing. Stuck burns are rechecked, and become claimed once the claim appears on those same
+  own 404 says no tombstone exists AND the L1 block at its height, read again, still holds its
+  kernel (a burn a reorg dropped stays pending, logged); an error, a timeout or an unreadable
+  answer, from the indexer or an L1 host, changes nothing. Stuck burns are rechecked, and
+  become claimed once the claim appears on those same
   terms. Behind an indexer that does not verify proofs, without `-accept-unverified-claims`,
   no burn is marked claimed and a stuck burn stays stuck once claimed (logged); burns are
   still marked stuck, since the indexer settles "no tombstone" on its committee's agreement
