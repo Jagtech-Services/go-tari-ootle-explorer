@@ -57,9 +57,14 @@
 // get_all_vns is asked for the roster of the epoch manager's current epoch, or, when
 // get_epoch_manager_stats failed, of the consensus epoch while consensus is Running,
 // and otherwise not at all: the node answers an epoch it holds no data for with an
-// internal error (handlers.rs get_all_vns).
+// internal error (handlers.rs get_all_vns). A roster entry names a validator and its
+// shard key, not the shard group it serves in that epoch, so it records no epoch
+// either: it only refreshes the last_checked_at of a validator already recorded. A
+// validator's last_seen_epoch moves only together with the shard group of that
+// epoch, from the indexer's roster (internal/explorer) or the node's own
+// committee_info.
 //
-// internal/db keeps the highest epoch seen and the shard group of the latest epoch,
+// internal/db keeps the highest epoch seen and the shard group of that epoch,
 // whichever source is behind, and adds a validator to the table only once its epoch
 // and whole shard group are known (db.UpsertValidatorHealth): a roster entry the
 // indexer has not described yet, or a node in no committee, is not written.
@@ -248,9 +253,10 @@ func checkNetwork(identity *validatornode.GetIdentityResponse, want ootle.Networ
 // check - see this package's doc comment); if that fails, or names another network,
 // the endpoint is skipped entirely for this poll. Otherwise every other method is
 // polled best-effort and merged into a single UpsertValidatorHealth call for this
-// validator's own row, plus (when a roster epoch is known) a best-effort
-// last_seen_epoch enrichment pass across the full roster from get_all_vns. See this
-// package's doc comment for which epoch each comes from.
+// validator's own row, plus (when a roster epoch is known) a best-effort pass over
+// get_all_vns's roster, which refreshes the last_checked_at of the other validators
+// already recorded and writes nothing else. See this package's doc comment for which
+// epoch each comes from.
 func (h *VNHealth) pollOne(ctx context.Context, ep Endpoint) error {
 	identity, err := ep.Client.GetIdentity(ctx)
 	if err != nil {
@@ -300,24 +306,22 @@ func (h *VNHealth) pollOne(ctx context.Context, ep Endpoint) error {
 		return fmt.Errorf("upsert validator health for %s: %w", self, err)
 	}
 
-	// Best-effort: enrich the FULL roster's last_seen_epoch from get_all_vns, when a
-	// roster epoch is known from one of the calls above. A failure here doesn't fail
-	// the whole poll - this validator's own row (above) is the one piece of data this
-	// endpoint is authoritative for; the rest of the roster is supplementary.
+	// Best-effort: the roster of get_all_vns, when a roster epoch is known from one of
+	// the calls above. An entry has no shard group, so it gives no epoch: the upsert
+	// only refreshes last_checked_at of a validator already recorded (see this
+	// package's doc comment). A failure here doesn't fail the whole poll - this
+	// validator's own row (above) is the one piece of data this endpoint is
+	// authoritative for; the rest of the roster is supplementary.
 	if rosterEpoch != nil {
 		if vns, err := ep.Client.GetAllVNs(ctx, *rosterEpoch); err != nil {
 			log.Printf("vnhealth: %s: get_all_vns: %v", who, err)
 		} else {
-			epoch := *rosterEpoch
 			for _, vn := range vns.VNs {
 				key := vn.PublicKey.String()
-				if key == self && health.LastSeenEpoch != nil {
-					continue // its own row above already has this epoch, with its shard group
+				if key == self {
+					continue // its own row is written above
 				}
-				if err := h.store.UpsertValidatorHealth(ctx, db.ValidatorHealth{
-					PublicKey:     key,
-					LastSeenEpoch: &epoch,
-				}); err != nil {
+				if err := h.store.UpsertValidatorHealth(ctx, db.ValidatorHealth{PublicKey: key}); err != nil {
 					log.Printf("vnhealth: %s: upsert roster entry %s: %v", who, key, err)
 				}
 			}

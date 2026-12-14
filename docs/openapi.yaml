@@ -429,15 +429,16 @@ components:
           format: int64
           minimum: 0
           description: >-
-            The highest epoch the validator was seen in, in the indexer's
-            roster or by a validator node. It never goes down.
+            The highest epoch the validator was seen in together with its
+            shard group: in the indexer's roster, or in a polled validator
+            node's own committee. It never goes down.
         shard_group_start:
           type: integer
           format: int32
           minimum: 0
           description: >-
-            First shard of the validator's shard group in the latest epoch
-            seen.
+            First shard of the validator's shard group in epoch
+            last_seen_epoch.
         shard_group_end_inclusive:
           type: integer
           format: int32
@@ -453,6 +454,10 @@ components:
         last_checked_at:
           type: string
           format: date-time
+          description: >-
+            When a source last wrote this row: the indexer's roster, a poll of
+            the validator node itself, or a polled node's roster listing it
+            (which changes no other column).
 
     BurnClaim:
       type: object

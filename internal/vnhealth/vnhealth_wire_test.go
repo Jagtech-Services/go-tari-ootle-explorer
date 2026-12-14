@@ -20,6 +20,7 @@ import (
 	"github.com/Jagtech-Services/go-tari-grpc-lib/v3/ootle"
 	"github.com/Jagtech-Services/go-tari-grpc-lib/v3/ootle/validatornode"
 
+	"github.com/Jagtech-Services/go-tari-ootle-explorer/internal/db"
 	"github.com/Jagtech-Services/go-tari-ootle-explorer/internal/libfixture"
 )
 
@@ -170,9 +171,8 @@ func TestPoll_V057Wire(t *testing.T) {
 	if !ok {
 		t.Fatalf("no upsert for the roster's other validator (%s)", otherKeyHex)
 	}
-	if other.LastSeenEpoch == nil || *other.LastSeenEpoch != 10990 ||
-		other.ShardGroupStart != nil || other.ShardGroupEndInclusive != nil || other.ConsensusStatus != nil {
-		t.Errorf("other = %+v, want last_seen_epoch 10990 only", other)
+	if other != (db.ValidatorHealth{PublicKey: otherKeyHex}) {
+		t.Errorf("other = %+v, want its public key only: get_all_vns gives no shard group, so no epoch", other)
 	}
 
 	for _, want := range []string{

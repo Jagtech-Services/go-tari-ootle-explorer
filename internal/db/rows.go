@@ -87,7 +87,9 @@ func (d *DB) MaxValidatorEpoch(ctx context.Context) (epoch uint64, ok bool, err 
 //
 // The shard group is given whole, with the epoch it is for: ShardGroupStart and
 // ShardGroupEndInclusive are both nil or both set, and set only with LastSeenEpoch.
-// UpsertValidatorHealth refuses anything else (ErrIncompleteShardGroup).
+// UpsertValidatorHealth refuses anything else (ErrIncompleteShardGroup). A caller
+// gives LastSeenEpoch only with the shard group of that epoch, too: alone it would
+// raise last_seen_epoch past the epoch of the stored shard group.
 //
 // UpsertValidatorHealth's SQL (below) merges rather than overwrites: a nil field here
 // never clobbers a non-nil value already stored by EITHER source (explorer's

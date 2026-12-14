@@ -246,9 +246,10 @@ func TestPoll_ZeroEndpoints_NoOpNoError(t *testing.T) {
 // succeeds" path: get_identity + get_consensus_status + get_epoch_manager_stats (with
 // a non-nil committee_info) + get_all_vns (roster including a second validator) all
 // succeed. Confirms the polled validator's own row gets full data (epoch, shard
-// group, consensus status) and the OTHER roster entry gets a last_seen_epoch-only
-// enrichment row (no shard_group/consensus_status - vnhealth only has that for
-// itself, not for other roster members - see pollOne's doc comment).
+// group, consensus status) and the OTHER roster entry gets an upsert of its public
+// key only, which refreshes its row's last_checked_at: vnhealth has no shard group
+// for other roster members, so it records no epoch for them either (see pollOne's
+// doc comment).
 func TestPoll_FullySuccessfulPoll_UpsertsSelfAndEnrichesRoster(t *testing.T) {
 	logBuf := captureLog(t)
 
@@ -306,13 +307,10 @@ func TestPoll_FullySuccessfulPoll_UpsertsSelfAndEnrichesRoster(t *testing.T) {
 
 	other, ok := store.find(otherKeyHex)
 	if !ok {
-		t.Fatalf("expected an enrichment upsert for %s (from get_all_vns)", otherKeyHex)
+		t.Fatalf("expected an upsert for %s (from get_all_vns)", otherKeyHex)
 	}
-	if other.LastSeenEpoch == nil || *other.LastSeenEpoch != 10990 {
-		t.Errorf("other.LastSeenEpoch = %v, want 10990", other.LastSeenEpoch)
-	}
-	if other.ShardGroupStart != nil || other.ShardGroupEndInclusive != nil || other.ConsensusStatus != nil {
-		t.Errorf("other = %+v, want shard_group/consensus_status all nil (vnhealth doesn't have that data for non-self roster entries)", other)
+	if other != (db.ValidatorHealth{PublicKey: otherKeyHex}) {
+		t.Errorf("other = %+v, want its public key only (vnhealth has no shard group for non-self roster entries, so no epoch either)", other)
 	}
 	if len(store.upserts) != 2 {
 		t.Errorf("len(upserts) = %d, want 2 (self once, the other roster entry once)", len(store.upserts))
@@ -435,14 +433,16 @@ func TestPoll_EpochAndShardGroupComeFromCommitteeInfo(t *testing.T) {
 	if n := store.count(selfKeyHex); n != 1 {
 		t.Errorf("%d upserts for the node, want 1: its roster entry adds nothing to its own row", n)
 	}
-	if other, ok := store.find(otherKeyHex); !ok || other.LastSeenEpoch == nil || *other.LastSeenEpoch != 10990 {
-		t.Errorf("other = %+v (found %v), want last_seen_epoch 10990", other, ok)
+	if other, ok := store.find(otherKeyHex); !ok || other != (db.ValidatorHealth{PublicKey: otherKeyHex}) {
+		t.Errorf("other = %+v (found %v), want its public key only", other, ok)
 	}
 }
 
 // TestPoll_StatsFail_RosterOfRunningConsensusEpoch: without get_epoch_manager_stats
 // the own row gets no epoch, but the roster is asked for the consensus epoch while
-// consensus is Running, and the node's own roster entry records that epoch.
+// consensus is Running. The consensus epoch is still recorded nowhere: the node's own
+// roster entry adds nothing to its row, and another validator's entry is its public
+// key only.
 func TestPoll_StatsFail_RosterOfRunningConsensusEpoch(t *testing.T) {
 	captureLog(t)
 	client := healthyClient(t, selfKeyHex)
@@ -450,6 +450,7 @@ func TestPoll_StatsFail_RosterOfRunningConsensusEpoch(t *testing.T) {
 	client.epochManagerStatsErr = errors.New("get_epoch_manager_stats: timeout")
 	client.allVNs = &validatornode.GetAllVNsResponse{VNs: []validatornode.BaseLayerValidatorNode{
 		{PublicKey: mustKey(t, selfKeyHex), ShardKey: mustShardKey(t, selfShardKeyHex)},
+		{PublicKey: mustKey(t, otherKeyHex), ShardKey: mustShardKey(t, otherShardKeyHex)},
 	}}
 	store := newFakeStore()
 
@@ -457,17 +458,65 @@ func TestPoll_StatsFail_RosterOfRunningConsensusEpoch(t *testing.T) {
 		t.Fatalf("Poll() error = %v", err)
 	}
 	if len(store.upserts) != 2 {
-		t.Fatalf("upserts = %+v, want the own row then the node's roster entry", store.upserts)
+		t.Fatalf("upserts = %+v, want the own row then the other validator's roster entry", store.upserts)
 	}
 	own, roster := store.upserts[0], store.upserts[1]
-	if own.LastSeenEpoch != nil || own.ShardGroupStart != nil || own.ConsensusStatus == nil || *own.ConsensusStatus != "Running" {
+	if own.PublicKey != selfKeyHex || own.LastSeenEpoch != nil || own.ShardGroupStart != nil || own.ConsensusStatus == nil || *own.ConsensusStatus != "Running" {
 		t.Errorf("own row = %+v, want status Running only", own)
 	}
-	if roster.PublicKey != selfKeyHex || roster.LastSeenEpoch == nil || *roster.LastSeenEpoch != 10990 || roster.ShardGroupStart != nil || roster.ConsensusStatus != nil {
-		t.Errorf("roster entry = %+v, want the node at epoch 10990 only", roster)
+	if roster != (db.ValidatorHealth{PublicKey: otherKeyHex}) {
+		t.Errorf("roster entry = %+v, want the other validator's public key only", roster)
 	}
 	if client.lastAllVNsEpoch != 10990 {
 		t.Errorf("get_all_vns epoch = %d, want the consensus epoch 10990", client.lastAllVNsEpoch)
+	}
+}
+
+// TestPoll_EpochOnlyWithItsShardGroup: whatever a node answers, no upsert carries an
+// epoch without the shard group of that epoch. A roster entry has no shard group, so
+// it records no epoch: the row of a validator a node lists in epoch 10991 keeps the
+// epoch and shard group last recorded for it, together.
+func TestPoll_EpochOnlyWithItsShardGroup(t *testing.T) {
+	roster := &validatornode.GetAllVNsResponse{VNs: []validatornode.BaseLayerValidatorNode{
+		{PublicKey: mustKey(t, selfKeyHex), ShardKey: mustShardKey(t, selfShardKeyHex)},
+		{PublicKey: mustKey(t, otherKeyHex), ShardKey: mustShardKey(t, otherShardKeyHex)},
+	}}
+	for name, setup := range map[string]func(c *fakeVNClient){
+		"in a committee": func(c *fakeVNClient) {
+			c.consensusStatus = &validatornode.GetConsensusStatusResponse{Epoch: 10991, Height: 5, State: validatornode.ConsensusRunning}
+			c.epochManagerStats = committeeStats(10991, 1, 64)
+		},
+		"in no committee": func(c *fakeVNClient) {
+			c.consensusStatus = &validatornode.GetConsensusStatusResponse{Epoch: 10991, State: validatornode.ConsensusIdle}
+			c.epochManagerStats = &validatornode.GetEpochManagerStatsResponse{CurrentEpoch: 10991, IsInitialScanningComplete: true}
+		},
+		"no epoch manager stats": func(c *fakeVNClient) {
+			c.consensusStatus = &validatornode.GetConsensusStatusResponse{Epoch: 10991, Height: 5, State: validatornode.ConsensusRunning}
+			c.epochManagerStatsErr = errors.New("get_epoch_manager_stats: timeout")
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			captureLog(t)
+			client := healthyClient(t, selfKeyHex)
+			client.allVNs = roster
+			setup(client)
+			store := newFakeStore()
+
+			if err := New([]Endpoint{{Label: "vn[0]", Client: client}}, ootle.Esmeralda, store).Poll(context.Background()); err != nil {
+				t.Fatalf("Poll() error = %v", err)
+			}
+			if client.getAllVNsCalls != 1 || client.lastAllVNsEpoch != 10991 {
+				t.Fatalf("get_all_vns called %d time(s), for epoch %d; want once, for 10991", client.getAllVNsCalls, client.lastAllVNsEpoch)
+			}
+			for _, u := range store.upserts {
+				if (u.LastSeenEpoch != nil) != (u.ShardGroupStart != nil && u.ShardGroupEndInclusive != nil) {
+					t.Errorf("upsert %+v: an epoch without its shard group, or a shard group without its epoch", u)
+				}
+			}
+			if other, ok := store.find(otherKeyHex); !ok || other != (db.ValidatorHealth{PublicKey: otherKeyHex}) {
+				t.Errorf("other = %+v (found %v), want its public key only", other, ok)
+			}
+		})
 	}
 }
 
