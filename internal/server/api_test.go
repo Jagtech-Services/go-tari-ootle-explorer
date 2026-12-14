@@ -648,7 +648,7 @@ func TestHandleAPIDocs_DarkThemeContrastOverrides(t *testing.T) {
 }
 
 func TestHandleAPIHealth_DegradedDatabase(t *testing.T) {
-	srv := newTestServer(t, &fakeStore{summaryErr: errors.New("connection refused")})
+	srv := newTestServer(t, &fakeStore{summaryErr: errors.New("failed to connect to `user=explorer database=explorer`: db.internal:5432: connection refused")})
 	rec := doRequest(t, srv.Handler(), "GET", "/api/health")
 	// Always 200 - a degraded DB is reported in the body, not via a non-200
 	// status, matching handleHealth's own behavior.
@@ -662,5 +662,12 @@ func TestHandleAPIHealth_DegradedDatabase(t *testing.T) {
 	}
 	if body["error"] == "" {
 		t.Errorf("body missing non-empty \"error\" field describing the degradation, got: %+v", body)
+	}
+	// The query's error names the database's host, user and database: it stays in
+	// the log.
+	for _, leak := range []string{"db.internal", "user=", "connection refused"} {
+		if strings.Contains(rec.Body.String(), leak) {
+			t.Errorf("body %s contains %q", rec.Body.String(), leak)
+		}
 	}
 }

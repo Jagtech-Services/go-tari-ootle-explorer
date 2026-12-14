@@ -512,7 +512,7 @@ func TestHandleHealth(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status = %d, want 200; body=%s", rec.Code, rec.Body.String())
 	}
-	if !strings.Contains(rec.Body.String(), "reachable") {
+	if rec.Body.String() != "ok (server process) - database: reachable\n" {
 		t.Errorf("body = %q, want it to report the database as reachable", rec.Body.String())
 	}
 }
@@ -521,12 +521,12 @@ func TestHandleHealth(t *testing.T) {
 // database in the body" behavior per this handler's own doc comment - a Postgres
 // outage is not reason to fail this liveness probe for the HTTP process itself.
 func TestHandleHealth_DegradedDatabase(t *testing.T) {
-	srv := newTestServer(t, &fakeStore{summaryErr: errors.New("connection refused")})
+	srv := newTestServer(t, &fakeStore{summaryErr: errors.New("failed to connect to `user=explorer database=explorer`: db.internal:5432: connection refused")})
 	rec := doRequest(t, srv.Handler(), "GET", "/health")
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status = %d, want 200 even when the database is degraded; body=%s", rec.Code, rec.Body.String())
 	}
-	if !strings.Contains(rec.Body.String(), "degraded") {
-		t.Errorf("body = %q, want it to report the database as degraded", rec.Body.String())
+	if rec.Body.String() != "ok (server process) - database: degraded\n" {
+		t.Errorf("body = %q, want it to report the database as degraded and no more", rec.Body.String())
 	}
 }

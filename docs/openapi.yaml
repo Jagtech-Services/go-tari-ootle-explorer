@@ -640,4 +640,7 @@ components:
           enum: [reachable, degraded]
         error:
           type: string
-          description: Present only when database is "degraded" - describes the underlying query error.
+          description: >-
+            Present only when database is "degraded" - a fixed text. The underlying
+            query error is in the server's log only, since it can name the
+            database's host, user and database.

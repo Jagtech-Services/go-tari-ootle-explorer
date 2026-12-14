@@ -43,6 +43,7 @@ import (
 	"embed"
 	"fmt"
 	"html/template"
+	"io"
 	"log"
 	"net/http"
 	"strconv"
@@ -584,14 +585,16 @@ func (s *Server) handleTemplatesPartial(w http.ResponseWriter, r *http.Request) 
 // heartbeat row somewhere - out of scope for this dispatch, see the dispatch
 // report). Always returns 200 - a degraded Postgres connection is reported in the
 // body, not via a non-200 status, since this is a liveness probe for the HTTP
-// process itself, not a readiness gate for the data behind it.
+// process itself, not a readiness gate for the data behind it. The query's error goes
+// to the log only: it can name the database's host, user and database.
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 	w.WriteHeader(http.StatusOK)
 
+	body := "ok (server process) - database: reachable\n"
 	if _, err := s.Store.GetLiveValidatorEpochSummary(r.Context()); err != nil {
-		fmt.Fprintf(w, "ok (server process) - database: degraded: %v\n", err)
-		return
+		log.Printf("server: health: database: %v", err)
+		body = "ok (server process) - database: degraded\n"
 	}
-	fmt.Fprintf(w, "ok (server process) - database: reachable\n")
+	_, _ = io.WriteString(w, body) // the client is gone if this fails
 }

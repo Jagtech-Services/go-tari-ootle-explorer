@@ -347,13 +347,16 @@ func (s *Server) handleAPITipInfo(w http.ResponseWriter, r *http.Request) {
 // deliberately NOT a poller-health check, just "is this HTTP process up and is its
 // Postgres connection queryable") but as a JSON body instead of plain text. Always
 // returns 200 - a degraded database is reported in the body, not via a non-200
-// status, unchanged from handleHealth's own behavior.
+// status, unchanged from handleHealth's own behavior. "error" is a fixed text, and
+// the query's error goes to the log only: it can name the database's host, user and
+// database.
 func (s *Server) handleAPIHealth(w http.ResponseWriter, r *http.Request) {
 	if _, err := s.Store.GetLiveValidatorEpochSummary(r.Context()); err != nil {
+		log.Printf("server: api: health: database: %v", err)
 		writeJSON(w, http.StatusOK, map[string]string{
 			"status":   "ok",
 			"database": "degraded",
-			"error":    err.Error(),
+			"error":    "the database query failed; the server's log has the detail",
 		})
 		return
 	}
