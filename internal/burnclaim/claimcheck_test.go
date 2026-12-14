@@ -413,6 +413,35 @@ func TestCheckClaims_FailuresApartDoNotStopThePass(t *testing.T) {
 	}
 }
 
+// TestCheckClaims_FailuresApartByAnswersDoNotStopThePass: an answer of any state the
+// indexer serves (a verified or unverified claim tombstone, or a Down one) ends a run
+// of failed lookups, as the indexer's own 404 does. Only MaxFailuresInARow failures
+// in a row stop the pass.
+func TestCheckClaims_FailuresApartByAnswersDoNotStopThePass(t *testing.T) {
+	down := answer{resp: &indexer.GetSubstateResponse{Version: 4, State: indexer.SubstateState{Down: &indexer.SubstateDown{}}, Verified: true}}
+	fail := answer{err: unavailable}
+	store := newFakeStore()
+	answers := map[indexer.SubstateID]answer{}
+	for i, a := range []answer{fail, fail, verifiedUp, fail, fail, unverifiedUp, fail, fail, down, fail, fail} {
+		c := commitment(fmt.Sprintf("%02x", 0xd0+i))
+		store.pending = append(store.pending, pendingBurn(fmt.Sprintf("tx%d", i), c, uint64(i+1)))
+		answers[tombstoneOf(c)] = a
+	}
+	tr := New(nil, &fakeIndexer{answers: answers}, store, 100, 1000)
+
+	pass, err := tr.CheckClaims(context.Background(), false)
+	if err != nil {
+		t.Fatalf("CheckClaims: %v", err)
+	}
+	checkSums(t, pass)
+	if pass.Checked != pass.Rows || pass.Rows != 11 {
+		t.Fatalf("pass = %+v, want all 11 burns taken up", pass)
+	}
+	if pass.Claimed != 1 || pass.Unverified != 1 || pass.Failed != 9 || len(pass.NotClaimed) != 0 {
+		t.Errorf("pass = %+v, want 1 claimed, 1 unverified, 9 failed (8 lookups and the Down answer)", pass)
+	}
+}
+
 func TestCheckClaims_RateLimitStopsAndResumes(t *testing.T) {
 	store := newFakeStore()
 	var ids []indexer.SubstateID
