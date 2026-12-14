@@ -2,12 +2,12 @@ package registrymetaclient
 
 import "fmt"
 
-// This file defines the same three-way error split as internal/indexerclient/errors.go,
-// for consistency across this repo's "talk to an upstream Tari-ecosystem HTTP service"
-// clients:
+// This file splits the client's errors three ways - no answer, an error status, an
+// answer that does not decode - so that no failure reads as an empty result:
 //
 //   - NetworkError: the HTTP request itself failed (dial/TLS/timeout/connection reset/
-//     context cancellation) - the metadata server was never reached.
+//     context cancellation) - no answer was received. The request may still have
+//     reached the server.
 //   - StatusError: the metadata server was reached but answered with a non-2xx HTTP
 //     status.
 //   - DecodeError: the response came back 2xx but didn't decode into the expected Go

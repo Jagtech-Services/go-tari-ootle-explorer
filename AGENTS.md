@@ -113,9 +113,6 @@ answer is worse than none. These follow go-tari-grpc-lib's own rules for its Oot
 - `internal/dbtest` — test helper: `Reset` drops every table the migrations create, so a
   Postgres test starts from an empty database. A migration that adds a table must add it to
   `dbtest.Tables`; `internal/db`'s tests fail until it does.
-- `internal/indexerclient` — REST client for the `tari_indexer` API surface above. Model on
-  `go-tari-explorer/internal/nodeclient`'s multi-host-with-failover pattern if multiple indexer
-  instances are ever configured, but v1 can be single-endpoint per network.
 - `internal/db` — Postgres access + embedded-SQL migration runner, same hand-rolled pattern as
   `go-tari-explorer/internal/db` (don't pull in golang-migrate for v1; the migration files are
   already named in its convention so it's a drop-in swap later if ever needed). Every binary
@@ -176,9 +173,9 @@ answer is worse than none. These follow go-tari-grpc-lib's own rules for its Oot
 2. `internal/db` — Postgres + migration runner, minimal-viable schema for exactly what v1
    needs (blocks/transactions summary table, validator/committee table, burn/claim table,
    template registry table). Don't front-load speculative columns.
-3. `internal/indexerclient` + `internal/explorer` — the indexer-polling subsystem, since
-   everything else in this repo either depends on it or is independent of it. Get this real
-   and working against a live testnet indexer before building the others.
+3. `internal/explorer` — the indexer-polling subsystem, on go-tari-grpc-lib's `ootle/indexer`
+   client, since everything else in this repo either depends on it or is independent of it.
+   Get this real and working against a live testnet indexer before building the others.
 4. `internal/vnhealth` — validator health, independent subsystem.
 5. `internal/burnclaim` — depends on both L1 GRPC and the indexer client, both from
    `go-tari-grpc-lib`.
