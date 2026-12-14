@@ -1,0 +1,16 @@
+Byte-for-byte copies of go-tari-grpc-lib's own fixtures in
+ootle/indexer/testdata, which the library checked against the tari-ootle Rust
+source at v0.57.0 (015986c1e60e7303747b9ddf514d6f5de365bf3e, 2026-11-27).
+First copied from go-tari-grpc-lib/v3 v3.5.1-0.20261213174734-9ce94a6809b5.
+
+  info.json      GET /info of a v0.57.0 indexer on esmeralda (version "0.57.0").
+  old_info.json  GET /info of a 0.40.2 indexer on esmeralda: it lacks members
+                 v0.57.0 requires, so VerifyNetwork reports ErrIncompatibleVersion.
+
+TestV057FixturesMatchLibrary fails when a copy differs from the library at the
+version go.mod pins. Copy them again then, from this directory:
+
+  lib="$(go list -m -f '{{.Dir}}' github.com/Jagtech-Services/go-tari-grpc-lib/v3)"
+  cp "$lib/ootle/indexer/testdata/info.json" "$lib/ootle/indexer/testdata/old_info.json" .
+
+and review what changed against the tests that read them.

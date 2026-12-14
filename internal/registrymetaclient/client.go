@@ -48,17 +48,42 @@ package registrymetaclient
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
+	"sort"
 	"strings"
 	"time"
+	"unicode"
+
+	"github.com/Jagtech-Services/go-tari-grpc-lib/v3/ootle/indexer"
 )
 
 // DefaultTimeout bounds a single request's total round-trip time - internal/registry's
 // polling loop must not hang forever against a dead or hung metadata server.
 const DefaultTimeout = 15 * time.Second
+
+// MaxResponseBytes caps a response body. A larger 2xx answer is a DecodeError,
+// never read truncated.
+const MaxResponseBytes = 8 << 20
+
+// maxErrorBodyBytes caps the part of a non-2xx answer a StatusError keeps.
+const maxErrorBodyBytes = 512
+
+// redacted is what a StatusError's Body has in place of a credential of the base URL.
+const redacted = "[redacted]"
+
+// minSecretBytes is the shortest string urlSecrets treats as a possible secret, and
+// minPathSegmentBytes the shortest path segment: shorter ones ("api", "v1") are
+// common words that redacting would only garble a message with.
+const (
+	minSecretBytes      = 3
+	minPathSegmentBytes = 8
+)
 
 // Client is an HTTP client for a single community template-metadata server instance's
 // base URL (already including its "/community-templates" path prefix - see this
@@ -67,6 +92,7 @@ const DefaultTimeout = 15 * time.Second
 type Client struct {
 	baseURL    string
 	httpClient *http.Client
+	secrets    []string // see urlSecrets
 }
 
 // New constructs a Client against baseURL (e.g. a network's config-driven
@@ -82,20 +108,129 @@ func New(baseURL string) *Client {
 // this package's own tests (httptest.Server + the server's default client) and
 // available to callers wanting non-default transport/timeout behavior.
 func NewWithHTTPClient(baseURL string, httpClient *http.Client) *Client {
+	trimmed := strings.TrimRight(baseURL, "/")
 	return &Client{
-		baseURL:    strings.TrimRight(baseURL, "/"),
+		baseURL:    trimmed,
 		httpClient: httpClient,
+		secrets:    urlSecrets(trimmed),
 	}
+}
+
+// urlSecrets returns, longest first, the parts of the base URL that can carry a
+// credential, as go-tari-grpc-lib's Ootle clients pick them out: its user name and
+// password, the Basic Authorization value net/http sends for them, its path and the
+// path segments of 8 bytes or more, and its query and query values. Each is held as
+// given and query- and path-escaped. A server or proxy can echo the
+// request in an error page, so a StatusError's Body has them replaced. Strings
+// shorter than 3 bytes are left alone: they are too common in ordinary text.
+func urlSecrets(raw string) []string {
+	set := map[string]bool{}
+	add := func(v string, minBytes int) {
+		if len(v) < minBytes {
+			return
+		}
+		for _, form := range []string{v, url.QueryEscape(v), url.PathEscape(v)} {
+			set[form] = true
+		}
+	}
+	// A base URL that does not parse sends no request, so has no answer to redact.
+	if u, err := url.Parse(raw); err == nil {
+		if u.User != nil {
+			user := u.User.Username()
+			pass, _ := u.User.Password()
+			add(user, minSecretBytes)
+			add(pass, minSecretBytes)
+			add(base64.StdEncoding.EncodeToString([]byte(user+":"+pass)), minSecretBytes)
+		}
+		if escaped := strings.TrimRight(u.EscapedPath(), "/"); escaped != "" {
+			add(escaped, minSecretBytes)
+			add(strings.TrimRight(u.Path, "/"), minSecretBytes)
+			for _, seg := range strings.Split(strings.Trim(u.Path, "/"), "/") {
+				add(seg, minPathSegmentBytes)
+			}
+		}
+		if u.RawQuery != "" {
+			add(u.RawQuery, minSecretBytes)
+			q, _ := url.ParseQuery(u.RawQuery)
+			for _, vs := range q {
+				for _, v := range vs {
+					add(v, minSecretBytes)
+				}
+			}
+		}
+	}
+	out := make([]string, 0, len(set))
+	for v := range set {
+		out = append(out, v)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if len(out[i]) != len(out[j]) {
+			return len(out[i]) > len(out[j])
+		}
+		return out[i] < out[j]
+	})
+	return out
+}
+
+// errorBody is the part of a non-2xx answer a StatusError keeps: the base URL's
+// credentials replaced (urlSecrets), control characters made spaces so that the
+// answer cannot start a line of its own in a log, then cut to maxErrorBodyBytes.
+func (c *Client) errorBody(body []byte) string {
+	text := string(body)
+	for _, secret := range c.secrets {
+		text = strings.ReplaceAll(text, secret, redacted)
+	}
+	text = strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) {
+			return ' '
+		}
+		return r
+	}, text)
+	text = strings.TrimSpace(text)
+	if len(text) > maxErrorBodyBytes {
+		text = strings.ToValidUTF8(text[:maxErrorBodyBytes], "") + " ... (truncated)"
+	}
+	return text
+}
+
+// withoutURL drops the request URL net/http puts in front of its errors (`Get
+// "https://...": dial tcp ...`), as go-tari-grpc-lib's clients do: the base URL may
+// carry credentials.
+func withoutURL(err error) error {
+	var urlErr *url.Error
+	if errors.As(err, &urlErr) {
+		return urlErr.Err
+	}
+	return err
 }
 
 // ListFeatured fetches GET /api/templates/featured - the one confirmed-working
 // read/list route this server exposes (see this package's doc comment for the "no
 // unfiltered list route" gap this deliberately does NOT paper over).
+//
+// An answer with an entry whose template_address is missing, null or not 64 hex
+// digits is a DecodeError, as a whole: such an entry has no key to be recorded
+// under. Every address is returned in lower case.
 func (c *Client) ListFeatured(ctx context.Context) ([]FeaturedTemplate, error) {
 	const op = "ListFeatured"
 	var out []FeaturedTemplate
 	if err := c.doGet(ctx, op, "/api/templates/featured", &out); err != nil {
 		return nil, err
+	}
+	if out == nil {
+		// "null" decodes without error but is no list: it must not read as none.
+		return nil, fmt.Errorf("registrymetaclient: %s: %w", op, &DecodeError{Op: op, Err: errors.New("the answer is null, not a list")})
+	}
+	for i := range out {
+		// The value is not quoted: it is whatever the server sent.
+		if out[i].TemplateAddress == "" {
+			return nil, fmt.Errorf("registrymetaclient: %s: %w", op, &DecodeError{Op: op, Err: fmt.Errorf("entry %d has no template_address", i)})
+		}
+		addr, err := indexer.ParseHash32(out[i].TemplateAddress)
+		if err != nil {
+			return nil, fmt.Errorf("registrymetaclient: %s: %w", op, &DecodeError{Op: op, Err: fmt.Errorf("entry %d: template_address is not 64 hex digits", i)})
+		}
+		out[i].TemplateAddress = addr.String()
 	}
 	return out, nil
 }
@@ -110,26 +245,32 @@ func (c *Client) doGet(ctx context.Context, op, path string, out interface{}) er
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, reqURL, nil)
 	if err != nil {
-		return fmt.Errorf("registrymetaclient: %s: %w", op, &NetworkError{Op: op, Err: err})
+		return fmt.Errorf("registrymetaclient: %s: %w", op, &NetworkError{Op: op, Err: withoutURL(err)})
 	}
 	req.Header.Set("Accept", "application/json")
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		return fmt.Errorf("registrymetaclient: %s: %w", op, &NetworkError{Op: op, Err: err})
+		return fmt.Errorf("registrymetaclient: %s: %w", op, &NetworkError{Op: op, Err: withoutURL(err)})
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 
-	body, err := io.ReadAll(resp.Body)
+	body, err := io.ReadAll(io.LimitReader(resp.Body, MaxResponseBytes+1))
 	if err != nil {
-		return fmt.Errorf("registrymetaclient: %s: %w", op, &NetworkError{Op: op, Err: err})
+		return fmt.Errorf("registrymetaclient: %s: %w", op, &NetworkError{Op: op, Err: withoutURL(err)})
 	}
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return fmt.Errorf("registrymetaclient: %s: %w", op, &StatusError{
 			Op:         op,
 			StatusCode: resp.StatusCode,
-			Body:       strings.TrimSpace(string(body)),
+			Body:       c.errorBody(body),
+		})
+	}
+	if len(body) > MaxResponseBytes {
+		return fmt.Errorf("registrymetaclient: %s: %w", op, &DecodeError{
+			Op:  op,
+			Err: fmt.Errorf("the response is larger than %d bytes", MaxResponseBytes),
 		})
 	}
 

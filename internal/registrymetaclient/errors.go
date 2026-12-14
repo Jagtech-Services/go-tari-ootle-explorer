@@ -2,17 +2,17 @@ package registrymetaclient
 
 import "fmt"
 
-// This file defines the same three-way error split as internal/indexerclient/errors.go
-// and internal/vnclient/errors.go, for consistency across this repo's three "talk to
-// an upstream Tari-ecosystem HTTP service" clients:
+// This file splits the client's errors three ways - no answer, an error status, an
+// answer that does not decode - so that no failure reads as an empty result:
 //
 //   - NetworkError: the HTTP request itself failed (dial/TLS/timeout/connection reset/
-//     context cancellation) - the metadata server was never reached.
+//     context cancellation) - no answer was received. The request may still have
+//     reached the server.
 //   - StatusError: the metadata server was reached but answered with a non-2xx HTTP
 //     status.
 //   - DecodeError: the response came back 2xx but didn't decode into the expected Go
 //     struct. Notably more likely to fire against THIS server than against
-//     indexerclient/vnclient: this server's own frontend is a single-page app with a
+//     tari_indexer: this server's own frontend is a single-page app with a
 //     catch-all route (confirmed live - see client.go's doc comment), so a wrong
 //     path/typo doesn't reliably surface as a clean 404 the way tari_indexer's REST
 //     API does; it can come back 200 with the SPA's HTML shell instead, which fails
@@ -37,7 +37,9 @@ func (e *NetworkError) Unwrap() error { return e.Err }
 type StatusError struct {
 	Op         string
 	StatusCode int
-	Body       string
+	// Body is the start of the answer's body, at most 512 bytes, with the base URL's
+	// credentials replaced by "[redacted]" and control characters by spaces.
+	Body string
 }
 
 func (e *StatusError) Error() string {

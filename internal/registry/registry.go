@@ -46,6 +46,8 @@ import (
 	"log"
 	"time"
 
+	"github.com/Jagtech-Services/go-tari-grpc-lib/v3/ootle/indexer"
+
 	"github.com/Jagtech-Services/go-tari-ootle-explorer/internal/db"
 	"github.com/Jagtech-Services/go-tari-ootle-explorer/internal/registrymetaclient"
 )
@@ -77,10 +79,20 @@ func New(client MetadataClient, store Store) *Registry {
 // Sync performs a one-shot sync: fetches the current featured-template list and
 // upserts every entry. Safe to re-run (every write is an idempotent, merge-safe
 // upsert - see db.UpsertTemplateRegistryMetadata's doc comment).
+//
+// A list with an entry whose template address is not 64 lower-case hex digits (the
+// form registrymetaclient.ListFeatured gives, and internal/explorer records) is an
+// error, and nothing of it is written: the entry has no key to be recorded under.
 func (r *Registry) Sync(ctx context.Context) (int, error) {
 	entries, err := r.Client.ListFeatured(ctx)
 	if err != nil {
 		return 0, fmt.Errorf("registry: sync: %w", err)
+	}
+	for i, e := range entries {
+		if addr, err := indexer.ParseHash32(e.TemplateAddress); err != nil || addr.String() != e.TemplateAddress {
+			// The value is not quoted: it is whatever the server sent.
+			return 0, fmt.Errorf("registry: sync: entry %d of %d: the template address is not 64 lower-case hex digits; nothing was written", i, len(entries))
+		}
 	}
 	for _, e := range entries {
 		row := toRow(e)
@@ -116,11 +128,12 @@ func (r *Registry) Follow(ctx context.Context, pollInterval time.Duration) error
 }
 
 // toRow converts a real FeaturedTemplate response entry into the merge-safe upsert
-// row shape. Every field is passed through as a pointer (even the "always present in
-// practice" core fields) so a genuinely absent/zero-value upstream field never
-// clobbers whatever internal/explorer's OWN upsert already stored for that column -
-// see db.UpsertTemplateRegistryMetadata's doc comment for the exact mechanics this
-// relies on.
+// row shape. Every member is passed through as the pointer it was decoded into (even
+// the "always present in practice" core fields): a member the answer left out or gave
+// as null is nil, so it never clobbers whatever internal/explorer's OWN upsert, or an
+// earlier sync, already stored for that column, and never adds a placeholder - see
+// db.UpsertTemplateRegistryMetadata's doc comment for the exact mechanics this relies
+// on. A member that is present is written as given, zero or not.
 //
 // json.RawMessage's null-handling: encoding/json decodes a JSON `null` value into a
 // non-nil json.RawMessage containing the literal 4 bytes "null" (NOT a nil/empty
@@ -130,23 +143,16 @@ func (r *Registry) Follow(ctx context.Context, pollInterval time.Duration) error
 // UpsertTemplateRegistryMetadata's COALESCE) rather than storing the literal string
 // "null" as a JSONB value.
 func toRow(e registrymetaclient.FeaturedTemplate) db.TemplateRegistryMetadataEntry {
-	templateName := e.TemplateName
-	authorPublicKey := e.AuthorPublicKey
-	binaryHash := e.BinaryHash
-	atEpoch := e.AtEpoch
-	isFeatured := e.IsFeatured
-	codeSize := e.CodeSize
-
 	return db.TemplateRegistryMetadataEntry{
 		TemplateAddress:    e.TemplateAddress,
-		TemplateName:       &templateName,
-		AuthorPublicKey:    &authorPublicKey,
-		BinaryHash:         &binaryHash,
-		AtEpoch:            &atEpoch,
+		TemplateName:       e.TemplateName,
+		AuthorPublicKey:    e.AuthorPublicKey,
+		BinaryHash:         e.BinaryHash,
+		AtEpoch:            e.AtEpoch,
 		MetadataHash:       e.MetadataHash,
 		AuthorFriendlyName: e.AuthorFriendlyName,
-		CodeSize:           &codeSize,
-		IsFeatured:         &isFeatured,
+		CodeSize:           e.CodeSize,
+		IsFeatured:         e.IsFeatured,
 		Metadata:           rawOrNil(e.Metadata),
 		Definition:         rawOrNil(e.Definition),
 	}

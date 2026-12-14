@@ -2,6 +2,7 @@ package db
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 )
@@ -35,20 +36,43 @@ type Validator struct {
 
 // UpsertValidator inserts or updates a single validator roster row, keyed on
 // public_key. Never touches consensus_status - see Validator's doc comment.
+//
+// last_seen_epoch is the highest epoch the validator was seen in (see
+// migrations/0001_init.up.sql), so it never goes down: a source that is behind the
+// other one (an indexer still syncing, a validator node a poll behind) cannot move it
+// back. The shard group is the one of the latest epoch: it is replaced only by one
+// seen in an epoch at least as late as the stored one, so the two sources cannot flip
+// it back and forth across an epoch boundary. UpsertValidatorHealth follows the same
+// rules.
 func (d *DB) UpsertValidator(ctx context.Context, v Validator) error {
 	_, err := d.Pool.Exec(ctx, `
 		INSERT INTO validators (public_key, last_seen_epoch, shard_group_start, shard_group_end_inclusive, last_checked_at)
 		VALUES ($1, $2, $3, $4, now())
 		ON CONFLICT (public_key) DO UPDATE SET
-			last_seen_epoch = EXCLUDED.last_seen_epoch,
-			shard_group_start = EXCLUDED.shard_group_start,
-			shard_group_end_inclusive = EXCLUDED.shard_group_end_inclusive,
+			last_seen_epoch = GREATEST(validators.last_seen_epoch, EXCLUDED.last_seen_epoch),
+			shard_group_start = CASE WHEN EXCLUDED.last_seen_epoch >= validators.last_seen_epoch
+				THEN EXCLUDED.shard_group_start ELSE validators.shard_group_start END,
+			shard_group_end_inclusive = CASE WHEN EXCLUDED.last_seen_epoch >= validators.last_seen_epoch
+				THEN EXCLUDED.shard_group_end_inclusive ELSE validators.shard_group_end_inclusive END,
 			last_checked_at = now()
 	`, v.PublicKey, v.LastSeenEpoch, v.ShardGroupStart, v.ShardGroupEndInclusive)
 	if err != nil {
 		return fmt.Errorf("db: upsert validator %s: %w", v.PublicKey, err)
 	}
 	return nil
+}
+
+// MaxValidatorEpoch returns the highest last_seen_epoch recorded for any validator,
+// by either source, and false when no validator is recorded.
+func (d *DB) MaxValidatorEpoch(ctx context.Context) (epoch uint64, ok bool, err error) {
+	var maxEpoch *uint64
+	if err := d.Pool.QueryRow(ctx, `SELECT MAX(last_seen_epoch) FROM validators`).Scan(&maxEpoch); err != nil {
+		return 0, false, fmt.Errorf("db: max validator epoch: %w", err)
+	}
+	if maxEpoch == nil {
+		return 0, false, nil
+	}
+	return *maxEpoch, true, nil
 }
 
 // ValidatorHealth is the row shape internal/vnhealth upserts into the SAME
@@ -61,10 +85,16 @@ func (d *DB) UpsertValidator(ctx context.Context, v Validator) error {
 // yet) still gives vnhealth a public_key worth recording as "recently seen", just not
 // a fresh last_seen_epoch/shard_group/consensus_status to go with it.
 //
+// The shard group is given whole, with the epoch it is for: ShardGroupStart and
+// ShardGroupEndInclusive are both nil or both set, and set only with LastSeenEpoch.
+// UpsertValidatorHealth refuses anything else (ErrIncompleteShardGroup). A caller
+// gives LastSeenEpoch only with the shard group of that epoch, too: alone it would
+// raise last_seen_epoch past the epoch of the stored shard group.
+//
 // UpsertValidatorHealth's SQL (below) merges rather than overwrites: a nil field here
 // never clobbers a non-nil value already stored by EITHER source (explorer's
 // UpsertValidator or a previous vnhealth poll) - see that method's own doc comment for
-// the exact COALESCE mechanics and why EXCLUDED can't be used naively for this.
+// the exact mechanics.
 type ValidatorHealth struct {
 	PublicKey              string
 	LastSeenEpoch          *uint64
@@ -73,108 +103,57 @@ type ValidatorHealth struct {
 	ConsensusStatus        *string
 }
 
-// UpsertValidatorHealth inserts or updates a single validators row from
-// internal/vnhealth, keyed on public_key, WITHOUT letting a nil field on this
-// specific call clobber a non-nil value already stored (by internal/explorer's
-// UpsertValidator, or an earlier UpsertValidatorHealth call) for that same column.
+// ErrIncompleteShardGroup is returned by UpsertValidatorHealth for a ValidatorHealth
+// with only one end of its shard group, or a shard group without the epoch it is for.
+var ErrIncompleteShardGroup = errors.New("db: a validator's shard group needs both ends and the epoch it is for")
+
+// UpsertValidatorHealth updates a single validators row from internal/vnhealth, keyed
+// on public_key, WITHOUT letting a nil field on this specific call clobber a non-nil
+// value already stored (by internal/explorer's UpsertValidator, or an earlier
+// UpsertValidatorHealth call) for that same column. It inserts a row only for a
+// complete description: epoch, shard group start and end all known.
 //
-// The mechanics: every nullable column's UPDATE assignment is
-// `COALESCE($n, validators.column)` - referencing the QUERY PARAMETER directly, NOT
-// `EXCLUDED.column`. This distinction matters and is easy to get wrong: if the INSERT
-// VALUES clause used `COALESCE($n, 0)` (to satisfy the column's NOT NULL constraint
-// for a genuinely brand-new row - see below) and the UPDATE clause then read
-// `EXCLUDED.column`, EXCLUDED would already contain that substituted 0/default, not
-// the original NULL, so `COALESCE(EXCLUDED.column, validators.column)` would
-// incorrectly prefer the substituted default over the existing row's real value on
-// every conflict. Reading the raw parameter directly in the UPDATE clause instead
-// (Postgres allows referencing the same bind parameter multiple times in one
-// statement) preserves the true "nil means unknown, don't touch" semantics through
-// both branches.
+// The mechanics:
+//   - last_seen_epoch = GREATEST(stored, $2): it never goes down, and a nil $2 leaves
+//     it as it is (GREATEST ignores NULL).
+//   - The shard group is replaced only when $2 is known and at least the stored
+//     epoch, as in UpsertValidator; a nil shard group leaves it as it is.
+//   - consensus_status = COALESCE($5, stored).
+//   - A public_key with no row yet gets one only when $2, $3 and $4 are all known.
+//     last_seen_epoch, shard_group_start and shard_group_end_inclusive are NOT NULL
+//     (migrations/0001_init.up.sql), and a placeholder such as 0 would show as data.
+//     Otherwise nothing is written: such a validator appears once the indexer's roster
+//     or a complete poll describes it.
 //
-// The INSERT branch's `COALESCE($n, 0)` (or `NULL` for consensus_status, which IS a
-// nullable column per migrations/0001_init.up.sql) only matters for a genuinely new
-// public_key vnhealth observes before internal/explorer ever has - last_seen_epoch/
-// shard_group_start/shard_group_end_inclusive are NOT NULL on this table, so a
-// brand-new row with no known epoch/shard-group yet gets 0 as an explicit
-// "unknown, not yet observed" placeholder rather than failing the insert; a
-// subsequent poll (from either source) with real data overwrites it via the same
-// COALESCE-on-update path once it's known.
+// The update runs first; the insert only when it found no row. Should another writer
+// insert the same public_key in between, the insert yields to it (ON CONFLICT DO
+// NOTHING), and this call's values wait for the next poll.
 func (d *DB) UpsertValidatorHealth(ctx context.Context, v ValidatorHealth) error {
+	if (v.ShardGroupStart == nil) != (v.ShardGroupEndInclusive == nil) ||
+		(v.ShardGroupStart != nil && v.LastSeenEpoch == nil) {
+		return fmt.Errorf("db: upsert validator health %s: %w", v.PublicKey, ErrIncompleteShardGroup)
+	}
 	_, err := d.Pool.Exec(ctx, `
+		WITH upd AS (
+			UPDATE validators SET
+				last_seen_epoch = GREATEST(validators.last_seen_epoch, $2::bigint),
+				shard_group_start = CASE WHEN $3::integer IS NOT NULL AND $2::bigint >= validators.last_seen_epoch
+					THEN $3::integer ELSE validators.shard_group_start END,
+				shard_group_end_inclusive = CASE WHEN $4::integer IS NOT NULL AND $2::bigint >= validators.last_seen_epoch
+					THEN $4::integer ELSE validators.shard_group_end_inclusive END,
+				consensus_status = COALESCE($5::text, validators.consensus_status),
+				last_checked_at = now()
+			WHERE public_key = $1
+			RETURNING 1
+		)
 		INSERT INTO validators (public_key, last_seen_epoch, shard_group_start, shard_group_end_inclusive, consensus_status, last_checked_at)
-		VALUES ($1, COALESCE($2, 0), COALESCE($3, 0), COALESCE($4, 0), $5, now())
-		ON CONFLICT (public_key) DO UPDATE SET
-			last_seen_epoch = COALESCE($2, validators.last_seen_epoch),
-			shard_group_start = COALESCE($3, validators.shard_group_start),
-			shard_group_end_inclusive = COALESCE($4, validators.shard_group_end_inclusive),
-			consensus_status = COALESCE($5, validators.consensus_status),
-			last_checked_at = now()
+		SELECT $1, $2::bigint, $3::integer, $4::integer, $5::text, now()
+		WHERE NOT EXISTS (SELECT 1 FROM upd)
+			AND $2::bigint IS NOT NULL AND $3::integer IS NOT NULL AND $4::integer IS NOT NULL
+		ON CONFLICT (public_key) DO NOTHING
 	`, v.PublicKey, v.LastSeenEpoch, v.ShardGroupStart, v.ShardGroupEndInclusive, v.ConsensusStatus)
 	if err != nil {
 		return fmt.Errorf("db: upsert validator health %s: %w", v.PublicKey, err)
-	}
-	return nil
-}
-
-// OotleBlock is the row shape for the `ootle_blocks` table, populated by
-// internal/explorer from GET /epoch-checkpoints/latest's commit-proof header - the
-// closest real analog to a "block" tari_indexer's REST API exposes (there is no plain
-// /blocks route - see migrations/0001_init.up.sql's own doc comment, which anticipated
-// this).
-//
-// IMPORTANT CAVEAT, flagged per AGENTS.md's "don't guess, flag what you can't verify"
-// rule (see internal/indexerclient.EpochCheckpointHeader's doc comment for the full
-// primary-source verification behind this): the real checkpoint header has NEITHER a
-// block id NOR a timestamp field, so:
-//   - BlockID is a SYNTHETIC identifier this repo computes itself (see
-//     syntheticBlockID in internal/explorer) - a SHA-256 hex digest over the header's
-//     own committed fields. It is NOT the real upstream consensus BlockId (computing
-//     that exactly would require replicating BlockHeader::calculate_block_id's hash
-//     schema, which needs fields - total_leader_fee, extra_data, protocol_version -
-//     this reduced wire header doesn't carry at all) but IS stable and collision-safe
-//     enough to key this table's rows on for v1.
-//   - Timestamp is this repo's own capture-time (time.Now().Unix() when
-//     internal/explorer fetched the checkpoint), NOT a real block-creation timestamp -
-//     there simply isn't one in this response. Callers should treat this column as
-//     "when this explorer last observed the latest checkpoint", not "when this block
-//     was produced". This is flagged in the dispatch report as a follow-up
-//     schema/semantics gap (e.g. renaming the column to observed_at in a later
-//     migration) rather than silently treated as a real block timestamp.
-//   - CommandCount is always 0 here: the checkpoint's own committed command is a
-//     single internal EndOfEpochCommand (crates/storage/src/consensus_models/
-//     epoch_checkpoint.rs), not the shard group's actual per-block transaction
-//     commands, so there is no meaningful "command count" to report from this
-//     endpoint either. This is consistent with 0 rather than actively misleading, but
-//     is not the same "number of Commands in the block body" semantic the column's
-//     doc comment in 0001_init.up.sql originally described for a real consensus
-//     block.
-//
-// JSON tags below (snake_case, matching this table's own column names) exist for
-// internal/server's GET /api/blocks - the first consumer that marshals this struct
-// directly rather than through an HTML view-adapter (see internal/server/server.go's
-// blockView) - so a JSON API caller gets stable, conventional key names instead of
-// encoding/json's default bare-Go-identifier fallback (e.g. "BlockID").
-type OotleBlock struct {
-	BlockID      string `json:"block_id"`
-	Height       uint64 `json:"height"`
-	Epoch        uint64 `json:"epoch"`
-	Timestamp    int64  `json:"timestamp"`
-	CommandCount int32  `json:"command_count"`
-}
-
-// UpsertOotleBlock inserts or updates a single ootle_blocks row, keyed on block_id.
-func (d *DB) UpsertOotleBlock(ctx context.Context, b OotleBlock) error {
-	_, err := d.Pool.Exec(ctx, `
-		INSERT INTO ootle_blocks (block_id, height, epoch, "timestamp", command_count)
-		VALUES ($1, $2, $3, $4, $5)
-		ON CONFLICT (block_id) DO UPDATE SET
-			height = EXCLUDED.height,
-			epoch = EXCLUDED.epoch,
-			"timestamp" = EXCLUDED."timestamp",
-			command_count = EXCLUDED.command_count
-	`, b.BlockID, b.Height, b.Epoch, b.Timestamp, b.CommandCount)
-	if err != nil {
-		return fmt.Errorf("db: upsert ootle block %s: %w", b.BlockID, err)
 	}
 	return nil
 }
@@ -251,12 +230,16 @@ type TemplateRegistryMetadataEntry struct {
 //
 // Same mechanics as db.UpsertValidatorHealth (see that method's doc comment for the
 // full reasoning): every column's UPDATE assignment is
-// `COALESCE($n, template_registry.column)`, reading the RAW QUERY PARAMETER directly,
-// NOT `EXCLUDED.column` - because the INSERT branch's own `COALESCE($n, empty-default)`-style
-// defaults (needed to satisfy this table's NOT NULL columns for a genuinely new
-// template_address internal/registry observes before internal/explorer ever does)
-// would otherwise get read back by an EXCLUDED-based UPDATE clause and incorrectly
-// preferred over a real, already-stored value on every conflict.
+// `COALESCE($n, template_registry.column)`, so a nil field leaves the stored value.
+// A template_address with no row yet gets one only when template_name,
+// author_public_key, binary_hash and at_epoch are all known: those columns are NOT
+// NULL, and a placeholder such as "" or 0 would show as data. Otherwise nothing is
+// written, and the template appears once internal/explorer's catalogue walk, or a
+// complete metadata-server entry, describes it. is_featured, when nil, takes its
+// column default false, which the column documents as "not known to be featured".
+// The update runs first; the insert only when it found no row. Should another writer
+// insert the same template_address in between, the insert yields to it (ON CONFLICT
+// DO NOTHING), and this call's values wait for the next sync.
 //
 // This is deliberately used for EVERY shared column (template_name/author_public_key/
 // binary_hash/at_epoch/metadata_hash), not just the five metadata-server-only ones:
@@ -272,25 +255,30 @@ type TemplateRegistryMetadataEntry struct {
 // round.
 func (d *DB) UpsertTemplateRegistryMetadata(ctx context.Context, t TemplateRegistryMetadataEntry) error {
 	_, err := d.Pool.Exec(ctx, `
+		WITH upd AS (
+			UPDATE template_registry SET
+				template_name = COALESCE($2::text, template_registry.template_name),
+				author_public_key = COALESCE($3::text, template_registry.author_public_key),
+				binary_hash = COALESCE($4::text, template_registry.binary_hash),
+				at_epoch = COALESCE($5::bigint, template_registry.at_epoch),
+				metadata_hash = COALESCE($6::text, template_registry.metadata_hash),
+				author_friendly_name = COALESCE($7::text, template_registry.author_friendly_name),
+				code_size = COALESCE($8::bigint, template_registry.code_size),
+				is_featured = COALESCE($9::boolean, template_registry.is_featured),
+				metadata = COALESCE($10::jsonb, template_registry.metadata),
+				definition = COALESCE($11::jsonb, template_registry.definition)
+			WHERE template_address = $1
+			RETURNING 1
+		)
 		INSERT INTO template_registry (
 			template_address, template_name, author_public_key, binary_hash, at_epoch,
 			metadata_hash, author_friendly_name, code_size, is_featured, metadata, definition
 		)
-		VALUES (
-			$1, COALESCE($2, ''), COALESCE($3, ''), COALESCE($4, ''), COALESCE($5, 0),
-			$6, $7, $8, COALESCE($9, false), $10, $11
-		)
-		ON CONFLICT (template_address) DO UPDATE SET
-			template_name = COALESCE($2, template_registry.template_name),
-			author_public_key = COALESCE($3, template_registry.author_public_key),
-			binary_hash = COALESCE($4, template_registry.binary_hash),
-			at_epoch = COALESCE($5, template_registry.at_epoch),
-			metadata_hash = COALESCE($6, template_registry.metadata_hash),
-			author_friendly_name = COALESCE($7, template_registry.author_friendly_name),
-			code_size = COALESCE($8, template_registry.code_size),
-			is_featured = COALESCE($9, template_registry.is_featured),
-			metadata = COALESCE($10, template_registry.metadata),
-			definition = COALESCE($11, template_registry.definition)
+		SELECT $1, $2::text, $3::text, $4::text, $5::bigint,
+			$6::text, $7::text, $8::bigint, COALESCE($9::boolean, false), $10::jsonb, $11::jsonb
+		WHERE NOT EXISTS (SELECT 1 FROM upd)
+			AND $2::text IS NOT NULL AND $3::text IS NOT NULL AND $4::text IS NOT NULL AND $5::bigint IS NOT NULL
+		ON CONFLICT (template_address) DO NOTHING
 	`,
 		t.TemplateAddress, t.TemplateName, t.AuthorPublicKey, t.BinaryHash, t.AtEpoch,
 		t.MetadataHash, t.AuthorFriendlyName, t.CodeSize, t.IsFeatured, t.Metadata, t.Definition,
@@ -320,23 +308,104 @@ type BurnClaim struct {
 	Status         string     `json:"status"`
 }
 
+// ErrBurnConflict is wrapped by InsertPendingBurnClaim's error, a *BurnConflictError,
+// when the burn cannot be recorded because burn_claims holds its commitment under
+// another kernel, its kernel with another commitment, or the same burn at another L1
+// height. One valid chain never holds a burn commitment twice: Tari's consensus
+// rejects a block holding a burn commitment the chain already has, or holding one twice
+// (validate_burn_commitment_not_in_db, base_layer/core/src/validation/aggregate_body/
+// aggregate_body_chain_validator.rs), and a kernel's hash covers its burn commitment.
+// A conflict therefore means the two burns were read from different chains (the
+// recorded one from a block a reorg has since replaced, or from an L1 host on another
+// fork) or that an L1 host answered wrongly; it is not a burn made twice. The error
+// is not a failure of the store: a scanner must go on past it.
+var ErrBurnConflict = errors.New("db: burn conflicts with a recorded burn")
+
+// BurnConflictError is InsertPendingBurnClaim's error when Seen, the burn it was
+// given, conflicts with Recorded, the row burn_claims holds (its kernel, commitment,
+// burn height and status). It wraps ErrBurnConflict.
+type BurnConflictError struct {
+	Seen     BurnClaim
+	Recorded BurnClaim
+}
+
+func (e *BurnConflictError) Error() string {
+	seen, rec := e.Seen, e.Recorded
+	switch {
+	case seen.L1BurnTxHash == rec.L1BurnTxHash && seen.Commitment == rec.Commitment:
+		return fmt.Sprintf("%v: burn kernel %s with commitment %s is recorded at L1 height %d, not %d",
+			ErrBurnConflict, rec.L1BurnTxHash, rec.Commitment, rec.BurnHeight, seen.BurnHeight)
+	case seen.L1BurnTxHash == rec.L1BurnTxHash:
+		return fmt.Sprintf("%v: burn kernel %s is recorded with commitment %s, not %s (recorded at L1 height %d, seen at %d)",
+			ErrBurnConflict, rec.L1BurnTxHash, rec.Commitment, seen.Commitment, rec.BurnHeight, seen.BurnHeight)
+	default:
+		return fmt.Sprintf("%v: burn kernel %s commits to %s, which is recorded under burn kernel %s (recorded at L1 height %d, seen at %d)",
+			ErrBurnConflict, seen.L1BurnTxHash, seen.Commitment, rec.L1BurnTxHash, rec.BurnHeight, seen.BurnHeight)
+	}
+}
+
+func (e *BurnConflictError) Unwrap() error { return ErrBurnConflict }
+
 // InsertPendingBurnClaim inserts a single newly-observed L1 burn as a 'pending' row,
 // keyed on l1_burn_tx_hash (the burn kernel's hash - see migration 0003's comment).
-// A conflict on EITHER l1_burn_tx_hash or commitment (both UNIQUE) is treated as
-// "already recorded, nothing to do" rather than an error: internal/burnclaim's L1
-// scanner re-scans overlapping height ranges across Follow ticks by design (see that
-// package's doc comment), so re-observing the same real burn is an expected, frequent
-// event, not a bug.
+// Recording the same burn again (the same kernel, commitment and height) is a no-op
+// rather than an error: internal/burnclaim's L1 scanner reads the last ReorgWindow
+// heights again on every Follow tick, so that a block a reorg replaced is read (see
+// Tracker.ReorgWindow), and a one-shot Scan may cover heights read before, so
+// re-observing the same real burn is an expected, frequent event, not a bug. A burn
+// whose kernel or commitment is recorded with another commitment or kernel (both are
+// UNIQUE), or whose kernel and commitment are recorded at another L1 height, is not
+// recorded, and the error is a *BurnConflictError (see ErrBurnConflict).
 func (d *DB) InsertPendingBurnClaim(ctx context.Context, b BurnClaim) error {
-	_, err := d.Pool.Exec(ctx, `
+	tag, err := d.Pool.Exec(ctx, `
 		INSERT INTO burn_claims (l1_burn_tx_hash, commitment, burn_height, status)
 		VALUES ($1, $2, $3, 'pending')
-		ON CONFLICT (l1_burn_tx_hash) DO NOTHING
+		ON CONFLICT DO NOTHING
 	`, b.L1BurnTxHash, b.Commitment, b.BurnHeight)
 	if err != nil {
 		return fmt.Errorf("db: insert pending burn claim %s: %w", b.L1BurnTxHash, err)
 	}
-	return nil
+	if tag.RowsAffected() == 1 {
+		return nil
+	}
+	// Not inserted: the kernel or the commitment is recorded already. The row with
+	// this kernel, if there is one, comes first.
+	var rec BurnClaim
+	err = d.Pool.QueryRow(ctx, `
+		SELECT l1_burn_tx_hash, commitment, burn_height, status FROM burn_claims
+		WHERE l1_burn_tx_hash = $1 OR commitment = $2
+		ORDER BY l1_burn_tx_hash = $1 DESC
+		LIMIT 1
+	`, b.L1BurnTxHash, b.Commitment).Scan(&rec.L1BurnTxHash, &rec.Commitment, &rec.BurnHeight, &rec.Status)
+	if err != nil {
+		// A conflicting row is never deleted, so none found is an error too.
+		return fmt.Errorf("db: insert pending burn claim %s: read the recorded burn: %w", b.L1BurnTxHash, err)
+	}
+	if rec.L1BurnTxHash == b.L1BurnTxHash && rec.Commitment == b.Commitment && rec.BurnHeight == b.BurnHeight {
+		return nil // the same burn, seen again
+	}
+	return &BurnConflictError{Seen: b, Recorded: rec}
+}
+
+// MovePendingBurnClaim gives the pending row recorded as from the kernel and burn
+// height of to, a burn with the same commitment, and reports whether it did. It moves
+// the row only while it is still pending with from's kernel, commitment and height;
+// its status and every other column are kept. internal/burnclaim calls it for a
+// conflict (ErrBurnConflict) once the L1 block at from's height no longer holds from's
+// kernel. It is an error for to to have another commitment.
+func (d *DB) MovePendingBurnClaim(ctx context.Context, from, to BurnClaim) (bool, error) {
+	if to.Commitment != from.Commitment {
+		return false, fmt.Errorf("db: move pending burn claim %s: commitment %s is not the recorded %s",
+			from.L1BurnTxHash, to.Commitment, from.Commitment)
+	}
+	tag, err := d.Pool.Exec(ctx, `
+		UPDATE burn_claims SET l1_burn_tx_hash = $4, burn_height = $5
+		WHERE l1_burn_tx_hash = $1 AND commitment = $2 AND burn_height = $3 AND status = 'pending'
+	`, from.L1BurnTxHash, from.Commitment, from.BurnHeight, to.L1BurnTxHash, to.BurnHeight)
+	if err != nil {
+		return false, fmt.Errorf("db: move pending burn claim %s: %w", from.L1BurnTxHash, err)
+	}
+	return tag.RowsAffected() == 1, nil
 }
 
 // ListBurnClaimsByStatus returns every burn_claims row with the given status
@@ -373,9 +442,10 @@ func (d *DB) ListBurnClaimsByStatus(ctx context.Context, status string) ([]BurnC
 // looks the row up by (it queries the indexer using the commitment, has no kernel
 // hash to hand at that point). claimedAt is this repo's own OBSERVATION time, not a
 // real upstream claim timestamp - see migration 0003's comment on why the substate
-// this is derived from carries no timestamp at all. A no-op (0 rows affected) if the
-// commitment is unknown or already claimed; callers don't need to treat that as an
-// error - see internal/burnclaim's own doc comment.
+// this is derived from carries no timestamp at all. It moves a 'stuck' row too: stuck
+// is an alert, and internal/burnclaim rechecks stuck burns. A no-op (0 rows affected)
+// if the commitment is unknown or already claimed; callers don't need to treat that as
+// an error - see internal/burnclaim's own doc comment.
 func (d *DB) MarkBurnClaimed(ctx context.Context, commitment string, claimedAt time.Time) error {
 	_, err := d.Pool.Exec(ctx, `
 		UPDATE burn_claims SET status = 'claimed', claimed_at = $2

@@ -1,11 +1,16 @@
 // Command vnhealth polls tari_validator_node's JSON-RPC API across every configured
-// validator endpoint and persists the result into Postgres. Supports both a one-shot
-// poll and a "keep polling" follow mode - see internal/vnhealth's package doc for the
-// Poll/Follow split.
+// validator endpoint, through go-tari-grpc-lib's ootle/validatornode client, and
+// persists the result into Postgres. Supports both a one-shot poll and a "keep
+// polling" follow mode - see internal/vnhealth's package doc for the Poll/Follow split.
+//
+// A node whose get_identity names another Ootle network than the one this explorer
+// records (-ootle-network, else the network's own name) is skipped and nothing of it
+// is written. Endpoints are named vn[0], vn[1], ... in logs, in the order configured,
+// never by their URL.
 //
 // IMPORTANT, per DISPATCH_BRIEF.md: no live tari_validator_node JSON-RPC endpoint was
-// available to run this against in this environment - see internal/vnclient and
-// internal/vnhealth's own package docs for the same callout.
+// available to run this against in this environment - see internal/vnhealth's package
+// doc for the same callout.
 package main
 
 import (
@@ -17,15 +22,17 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/Jagtech-Services/go-tari-grpc-lib/v3/ootle/validatornode"
+
 	"github.com/Jagtech-Services/go-tari-ootle-explorer/internal/config"
 	"github.com/Jagtech-Services/go-tari-ootle-explorer/internal/db"
-	"github.com/Jagtech-Services/go-tari-ootle-explorer/internal/vnclient"
 	"github.com/Jagtech-Services/go-tari-ootle-explorer/internal/vnhealth"
 )
 
 func main() {
 	configFile := flag.String("config", "", "Path to a TOML config file (env: TARI_OOTLE_EXPLORER_CONFIG_FILE)")
 	network := flag.String("network", "", "Network name to run against, e.g. esmeralda (env: TARI_OOTLE_EXPLORER_NETWORK; default: localnet)")
+	ootleNetwork := flag.String("ootle-network", "", "Ootle network the validator nodes must take part in, e.g. esmeralda (env: TARI_OOTLE_EXPLORER_OOTLE_NETWORK; default: the -network name, which must then be an Ootle network name)")
 	postgresDSN := flag.String("postgres-dsn", "", "Postgres connection string (env: TARI_OOTLE_EXPLORER_POSTGRES_DSN)")
 	validatorURLs := flag.String("validator-jsonrpc-urls", "", "Comma-separated tari_validator_node JSON-RPC URL(s) for the active network (env: TARI_OOTLE_EXPLORER_VALIDATOR_JSONRPC_URLS) - may be empty, see internal/vnhealth's doc comment on the zero-endpoint case")
 	mode := flag.String("mode", "poll", `Mode: "poll" (one-shot pass across every configured VN endpoint) or "follow" (keeps polling)`)
@@ -41,14 +48,19 @@ func main() {
 		Network:              *network,
 		PostgresDSN:          *postgresDSN,
 		ValidatorJSONRPCURLs: *validatorURLs,
+		OotleNetwork:         *ootleNetwork,
 	})
 	if err != nil {
 		log.Fatalf("vnhealth: %v", err)
 	}
+	ootleNet, err := cfg.ResolveOotleNetwork()
+	if err != nil {
+		log.Fatalf("vnhealth: %v", err)
+	}
 
-	endpoints := make([]vnhealth.Endpoint, 0, len(cfg.Network.ValidatorJSONRPCURLs))
-	for _, url := range cfg.Network.ValidatorJSONRPCURLs {
-		endpoints = append(endpoints, vnhealth.Endpoint{URL: url, Client: vnclient.New(url)})
+	endpoints, err := vnhealth.NewEndpoints(cfg.Network.ValidatorJSONRPCURLs, validatornode.WithDefaultTimeout(vnhealth.VNTimeout))
+	if err != nil {
+		log.Fatal(err) // names the endpoint by its label, never its URL
 	}
 
 	var store vnhealth.Store
@@ -68,17 +80,17 @@ func main() {
 		store = database
 	}
 
-	h := vnhealth.New(endpoints, store)
+	h := vnhealth.New(endpoints, ootleNet, store)
 
 	switch *mode {
 	case "poll":
-		log.Printf("vnhealth: polling network %q (%d VN endpoint(s) configured)", cfg.ActiveNetwork, len(endpoints))
+		log.Printf("vnhealth: polling network %q, Ootle network %s (%d VN endpoint(s) configured)", cfg.ActiveNetwork, ootleNet, len(endpoints))
 		if err := h.Poll(ctx); err != nil {
 			log.Fatalf("vnhealth: poll: %v", err)
 		}
 		log.Printf("vnhealth: poll complete")
 	case "follow":
-		log.Printf("vnhealth: following network %q (%d VN endpoint(s) configured), poll interval %s", cfg.ActiveNetwork, len(endpoints), *pollInterval)
+		log.Printf("vnhealth: following network %q, Ootle network %s (%d VN endpoint(s) configured), poll interval %s", cfg.ActiveNetwork, ootleNet, len(endpoints), *pollInterval)
 		if err := h.Follow(ctx, *pollInterval); err != nil && ctx.Err() == nil {
 			log.Fatalf("vnhealth: follow: %v", err)
 		}

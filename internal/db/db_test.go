@@ -2,13 +2,17 @@ package db
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	pgquery "github.com/pganalyze/pg_query_go/v5"
+
+	"github.com/Jagtech-Services/go-tari-ootle-explorer/internal/dbtest"
 )
 
 // TestMigrationsParseAsValidPostgresSQL is the "dry parse" validation this package's
@@ -58,33 +62,25 @@ func TestMigrationsParseAsValidPostgresSQL(t *testing.T) {
 // confirming both migration files apply without error and are correctly recorded in
 // schema_migrations (including the "already applied" no-op path on a second run).
 //
-// This sandbox has no reachable Postgres server (no local postgres/pg_ctl binary
-// installed, no docker available to run testcontainers-go, and nothing vendored
-// elsewhere in this ecosystem's go.sum providing one - see the dispatch report for
-// exactly what was checked) and no live one was available to test against, so this
-// test SKIPS rather than either failing the whole suite or - worse - fabricating a
-// pass. It activates automatically the moment a real DSN is available via
-// TEST_POSTGRES_DSN (CI/dev-machine Postgres) or the package's own DefaultPostgresDSN
-// default is actually reachable, so this is real coverage, gated behind an environment
-// precondition, not a permanently-skipped test.
+// It runs only when TEST_POSTGRES_DSN names a database, and SKIPS otherwise rather
+// than failing the whole suite or fabricating a pass. There is no default DSN:
+// dbtest.Reset drops every table, so the tests must never reach a database the
+// binaries use (dbtest.Reset also refuses one whose name does not contain "test").
 func TestMigrate_AppliesCleanlyAgainstRealPostgres(t *testing.T) {
-	dsn := os.Getenv("TEST_POSTGRES_DSN")
-	if dsn == "" {
-		dsn = "postgres://tari_ootle_explorer:tari_ootle_explorer@localhost:5432/tari_ootle_explorer?sslmode=disable"
-	}
+	dsn := requireTestDSN(t)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 
 	database, err := Connect(ctx, dsn)
 	if err != nil {
-		t.Skipf("SKIP: no reachable Postgres to test a real migration apply against (tried %s): %v", dsn, err)
+		t.Skipf("SKIP: no reachable Postgres to test a real migration apply against (TEST_POSTGRES_DSN): %v", err)
 	}
 	defer database.Close()
 
 	// Start from a clean slate so this test is repeatable against a persistent dev
 	// Postgres instance, not just a throwaway one.
-	if _, err := database.Pool.Exec(ctx, `DROP TABLE IF EXISTS schema_migrations, ootle_blocks, validators, burn_claims, template_registry CASCADE`); err != nil {
+	if err := dbtest.Reset(ctx, database.Pool); err != nil {
 		t.Fatalf("cleanup before test: %v", err)
 	}
 
@@ -92,7 +88,7 @@ func TestMigrate_AppliesCleanlyAgainstRealPostgres(t *testing.T) {
 		t.Fatalf("Migrate() error = %v", err)
 	}
 
-	wantTables := []string{"ootle_blocks", "validators", "burn_claims", "template_registry"}
+	wantTables := []string{"ootle_blocks", "validators", "burn_claims", "template_registry", "epoch_checkpoints"}
 	for _, table := range wantTables {
 		var exists bool
 		err := database.Pool.QueryRow(ctx,
@@ -106,7 +102,7 @@ func TestMigrate_AppliesCleanlyAgainstRealPostgres(t *testing.T) {
 		}
 	}
 
-	for _, version := range []string{"0001_init", "0002_template_registry_correction", "0003_burn_claims_correction", "0004_template_registry_metadata_server_fields"} {
+	for _, version := range []string{"0001_init", "0002_template_registry_correction", "0003_burn_claims_correction", "0004_template_registry_metadata_server_fields", "0005_epoch_checkpoints"} {
 		var got string
 		if err := database.Pool.QueryRow(ctx, `SELECT version FROM schema_migrations WHERE version = $1`, version).Scan(&got); err != nil {
 			t.Fatalf("expected schema_migrations to record %s: %v", version, err)
@@ -131,27 +127,22 @@ func TestMigrate_AppliesCleanlyAgainstRealPostgres(t *testing.T) {
 // those columns, while still applying B's own fields (consensus_status,
 // last_seen_epoch) on top.
 //
-// Gated behind a reachable real Postgres exactly like
-// TestMigrate_AppliesCleanlyAgainstRealPostgres above (see that test's doc comment
-// for why this sandbox has none, and DISPATCH_BRIEF.md's report for the explicit
-// "not run against a real Postgres this round" callout) - SKIPS rather than either
+// Gated behind TEST_POSTGRES_DSN exactly like
+// TestMigrate_AppliesCleanlyAgainstRealPostgres above - SKIPS rather than either
 // failing the suite or fabricating a pass.
 func TestUpsertValidatorHealth_MergesWithoutClobberingOtherSourcesFields(t *testing.T) {
-	dsn := os.Getenv("TEST_POSTGRES_DSN")
-	if dsn == "" {
-		dsn = "postgres://tari_ootle_explorer:tari_ootle_explorer@localhost:5432/tari_ootle_explorer?sslmode=disable"
-	}
+	dsn := requireTestDSN(t)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 
 	database, err := Connect(ctx, dsn)
 	if err != nil {
-		t.Skipf("SKIP: no reachable Postgres to test real upsert merge semantics against (tried %s): %v", dsn, err)
+		t.Skipf("SKIP: no reachable Postgres to test real upsert merge semantics against (TEST_POSTGRES_DSN): %v", err)
 	}
 	defer database.Close()
 
-	if _, err := database.Pool.Exec(ctx, `DROP TABLE IF EXISTS schema_migrations, ootle_blocks, validators, burn_claims, template_registry CASCADE`); err != nil {
+	if err := dbtest.Reset(ctx, database.Pool); err != nil {
 		t.Fatalf("cleanup before test: %v", err)
 	}
 	if err := database.Migrate(ctx); err != nil {
@@ -239,8 +230,9 @@ func TestUpsertValidatorHealth_MergesWithoutClobberingOtherSourcesFields(t *test
 	}
 
 	// Finally: a brand-new public_key vnhealth observes before internal/explorer
-	// ever does (e.g. a VN not yet in the indexer's roster) must insert cleanly with
-	// 0 placeholders for the NOT NULL shard/epoch columns, not fail the insert.
+	// ever does (e.g. a VN not yet in the indexer's roster), with no epoch or shard
+	// group known, gets no row at all: the NOT NULL shard/epoch columns would need
+	// placeholders, which would show as data (shard group 0-0, epoch 0).
 	const newPubKey = "c480fe3a76f03dcdce8d7c85ac7d0001ec97b667260172709b23818c8707e503"
 	onlineStatus := "Running"
 	if err := database.UpsertValidatorHealth(ctx, ValidatorHealth{
@@ -249,17 +241,245 @@ func TestUpsertValidatorHealth_MergesWithoutClobberingOtherSourcesFields(t *test
 	}); err != nil {
 		t.Fatalf("UpsertValidatorHealth() [new public_key, partial] error = %v", err)
 	}
-	var newShardStart, newShardEnd int32
-	var newLastSeenEpoch int64
-	err = database.Pool.QueryRow(ctx,
-		`SELECT last_seen_epoch, shard_group_start, shard_group_end_inclusive FROM validators WHERE public_key = $1`,
-		newPubKey,
-	).Scan(&newLastSeenEpoch, &newShardStart, &newShardEnd)
-	if err != nil {
-		t.Fatalf("query newly-inserted row: %v", err)
+	if _, ok := readValidator(t, database, newPubKey); ok {
+		t.Errorf("a partial poll of an unknown validator wrote a row, want none")
 	}
-	if newLastSeenEpoch != 0 || newShardStart != 0 || newShardEnd != 0 {
-		t.Errorf("new row = last_seen_epoch=%d shard=[%d,%d], want all 0 placeholders", newLastSeenEpoch, newShardStart, newShardEnd)
+}
+
+// validatorRow is a validators row as the tests below read it.
+type validatorRow struct {
+	epoch           int64
+	start, end      int32
+	consensusStatus *string
+}
+
+// readValidator reads publicKey's row; ok is false when there is none.
+func readValidator(t *testing.T, database *DB, publicKey string) (row validatorRow, ok bool) {
+	t.Helper()
+	err := database.Pool.QueryRow(context.Background(),
+		`SELECT last_seen_epoch, shard_group_start, shard_group_end_inclusive, consensus_status FROM validators WHERE public_key = $1`,
+		publicKey,
+	).Scan(&row.epoch, &row.start, &row.end, &row.consensusStatus)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return validatorRow{}, false
+	}
+	if err != nil {
+		t.Fatalf("read validator %s: %v", publicKey, err)
+	}
+	return row, true
+}
+
+func ptr[T any](v T) *T { return &v }
+
+func statusOf(row validatorRow) string {
+	if row.consensusStatus == nil {
+		return "<nil>"
+	}
+	return *row.consensusStatus
+}
+
+// TestUpsertValidatorHealth_NoIncompleteInsert: vnhealth adds a validator nobody has
+// described yet only with its epoch and whole shard group; anything less writes
+// nothing, without an error.
+func TestUpsertValidatorHealth_NoIncompleteInsert(t *testing.T) {
+	database := connectForReadTests(t)
+	ctx := context.Background()
+	const key = "10780fe1b4d31f8350e4b881dccd8f8210ce056050ac6dd8cca88ca16710b044"
+
+	for _, partial := range []ValidatorHealth{
+		{PublicKey: key},
+		{PublicKey: key, ConsensusStatus: ptr("Running")},
+		{PublicKey: key, LastSeenEpoch: ptr(uint64(10990))},
+		{PublicKey: key, LastSeenEpoch: ptr(uint64(10990)), ConsensusStatus: ptr("Idle")},
+	} {
+		if err := database.UpsertValidatorHealth(ctx, partial); err != nil {
+			t.Fatalf("UpsertValidatorHealth(%+v) error = %v", partial, err)
+		}
+		if row, ok := readValidator(t, database, key); ok {
+			t.Fatalf("UpsertValidatorHealth(%+v) wrote %+v, want no row", partial, row)
+		}
+	}
+
+	if err := database.UpsertValidatorHealth(ctx, ValidatorHealth{
+		PublicKey:              key,
+		LastSeenEpoch:          ptr(uint64(10990)),
+		ShardGroupStart:        ptr(uint32(1)),
+		ShardGroupEndInclusive: ptr(uint32(128)),
+		ConsensusStatus:        ptr("Running"),
+	}); err != nil {
+		t.Fatalf("UpsertValidatorHealth(complete) error = %v", err)
+	}
+	row, ok := readValidator(t, database, key)
+	if !ok || row.epoch != 10990 || row.start != 1 || row.end != 128 || statusOf(row) != "Running" {
+		t.Errorf("row = %+v (status %s), found %v; want epoch 10990, shard group 1-128, Running", row, statusOf(row), ok)
+	}
+}
+
+// TestUpsertValidatorHealth_RejectsIncompleteShardGroup: half a shard group, or one
+// without the epoch it is for, is an error and changes nothing.
+func TestUpsertValidatorHealth_RejectsIncompleteShardGroup(t *testing.T) {
+	database := connectForReadTests(t)
+	ctx := context.Background()
+	const key = "10780fe1b4d31f8350e4b881dccd8f8210ce056050ac6dd8cca88ca16710b044"
+	if err := database.UpsertValidator(ctx, Validator{PublicKey: key, LastSeenEpoch: 10, ShardGroupStart: 1, ShardGroupEndInclusive: 128}); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, bad := range []ValidatorHealth{
+		{PublicKey: key, LastSeenEpoch: ptr(uint64(11)), ShardGroupStart: ptr(uint32(129))},
+		{PublicKey: key, LastSeenEpoch: ptr(uint64(11)), ShardGroupEndInclusive: ptr(uint32(256))},
+		{PublicKey: key, ShardGroupStart: ptr(uint32(129)), ShardGroupEndInclusive: ptr(uint32(256))},
+	} {
+		bad.ConsensusStatus = ptr("Running")
+		err := database.UpsertValidatorHealth(ctx, bad)
+		if !errors.Is(err, ErrIncompleteShardGroup) {
+			t.Errorf("UpsertValidatorHealth(%+v) error = %v, want ErrIncompleteShardGroup", bad, err)
+		}
+	}
+	row, ok := readValidator(t, database, key)
+	if !ok || row.epoch != 10 || row.start != 1 || row.end != 128 || row.consensusStatus != nil {
+		t.Errorf("row = %+v (status %s), want epoch 10, shard group 1-128 and no status, unchanged", row, statusOf(row))
+	}
+}
+
+// TestUpsertValidatorHealth_EpochNeverRegresses: a poll behind the stored epoch moves
+// neither the epoch nor the shard group; it still records the consensus status, which
+// is the node's state now. A poll at the stored epoch or later moves the shard group.
+func TestUpsertValidatorHealth_EpochNeverRegresses(t *testing.T) {
+	database := connectForReadTests(t)
+	ctx := context.Background()
+	const key = "10780fe1b4d31f8350e4b881dccd8f8210ce056050ac6dd8cca88ca16710b044"
+
+	steps := []struct {
+		name       string
+		epoch      uint64
+		start, end uint32
+		status     string
+		want       validatorRow
+	}{
+		{"first", 10, 1, 128, "Running", validatorRow{epoch: 10, start: 1, end: 128}},
+		{"older epoch", 5, 129, 256, "Syncing", validatorRow{epoch: 10, start: 1, end: 128}},
+		{"same epoch", 10, 129, 256, "Running", validatorRow{epoch: 10, start: 129, end: 256}},
+		{"later epoch", 11, 1, 64, "Idle", validatorRow{epoch: 11, start: 1, end: 64}},
+	}
+	for _, step := range steps {
+		if err := database.UpsertValidatorHealth(ctx, ValidatorHealth{
+			PublicKey:              key,
+			LastSeenEpoch:          ptr(step.epoch),
+			ShardGroupStart:        ptr(step.start),
+			ShardGroupEndInclusive: ptr(step.end),
+			ConsensusStatus:        ptr(step.status),
+		}); err != nil {
+			t.Fatalf("%s: UpsertValidatorHealth() error = %v", step.name, err)
+		}
+		row, ok := readValidator(t, database, key)
+		if !ok || row.epoch != step.want.epoch || row.start != step.want.start || row.end != step.want.end || statusOf(row) != step.status {
+			t.Errorf("%s: row = epoch %d, shard group %d-%d, %s; want epoch %d, shard group %d-%d, %s",
+				step.name, row.epoch, row.start, row.end, statusOf(row), step.want.epoch, step.want.start, step.want.end, step.status)
+		}
+	}
+
+	// An epoch alone, behind the stored one, changes nothing either.
+	if err := database.UpsertValidatorHealth(ctx, ValidatorHealth{PublicKey: key, LastSeenEpoch: ptr(uint64(3))}); err != nil {
+		t.Fatal(err)
+	}
+	if row, _ := readValidator(t, database, key); row.epoch != 11 || row.start != 1 || row.end != 64 {
+		t.Errorf("after an older epoch alone: row = %+v, want epoch 11, shard group 1-64", row)
+	}
+}
+
+// TestMaxValidatorEpoch: the highest epoch either source recorded, and none for an
+// empty table.
+func TestMaxValidatorEpoch(t *testing.T) {
+	database := connectForReadTests(t)
+	ctx := context.Background()
+
+	if epoch, ok, err := database.MaxValidatorEpoch(ctx); err != nil || ok {
+		t.Fatalf("empty table: MaxValidatorEpoch() = %d, %v, %v; want none", epoch, ok, err)
+	}
+
+	const (
+		keyA = "10780fe1b4d31f8350e4b881dccd8f8210ce056050ac6dd8cca88ca16710b044"
+		keyB = "df9ecf4c79e5ad77701cfc88c196632b353149d85810a381f469f8fc05dc1b92"
+	)
+	if err := database.UpsertValidator(ctx, Validator{PublicKey: keyA, LastSeenEpoch: 10, ShardGroupStart: 1, ShardGroupEndInclusive: 128}); err != nil {
+		t.Fatal(err)
+	}
+	epoch12, start, end := uint64(12), uint32(129), uint32(256)
+	if err := database.UpsertValidatorHealth(ctx, ValidatorHealth{PublicKey: keyB, LastSeenEpoch: &epoch12, ShardGroupStart: &start, ShardGroupEndInclusive: &end}); err != nil {
+		t.Fatal(err)
+	}
+	if err := database.UpsertValidator(ctx, Validator{PublicKey: keyB, LastSeenEpoch: 3, ShardGroupStart: 1, ShardGroupEndInclusive: 128}); err != nil {
+		t.Fatal(err)
+	}
+	if epoch, ok, err := database.MaxValidatorEpoch(ctx); err != nil || !ok || epoch != 12 {
+		t.Errorf("MaxValidatorEpoch() = %d, %v, %v; want 12", epoch, ok, err)
+	}
+}
+
+// TestUpsertValidator_EpochNeverRegresses: an indexer roster behind the stored epoch
+// (an indexer still syncing) moves neither the epoch nor the shard group.
+func TestUpsertValidator_EpochNeverRegresses(t *testing.T) {
+	database := connectForReadTests(t)
+	ctx := context.Background()
+	const key = "10780fe1b4d31f8350e4b881dccd8f8210ce056050ac6dd8cca88ca16710b044"
+
+	steps := []struct {
+		name string
+		in   Validator
+		want validatorRow
+	}{
+		{"first", Validator{LastSeenEpoch: 10, ShardGroupStart: 1, ShardGroupEndInclusive: 128}, validatorRow{epoch: 10, start: 1, end: 128}},
+		{"older epoch", Validator{LastSeenEpoch: 5, ShardGroupStart: 129, ShardGroupEndInclusive: 256}, validatorRow{epoch: 10, start: 1, end: 128}},
+		{"same epoch", Validator{LastSeenEpoch: 10, ShardGroupStart: 129, ShardGroupEndInclusive: 256}, validatorRow{epoch: 10, start: 129, end: 256}},
+		{"later epoch", Validator{LastSeenEpoch: 12, ShardGroupStart: 1, ShardGroupEndInclusive: 64}, validatorRow{epoch: 12, start: 1, end: 64}},
+	}
+	for _, step := range steps {
+		step.in.PublicKey = key
+		if err := database.UpsertValidator(ctx, step.in); err != nil {
+			t.Fatalf("%s: UpsertValidator() error = %v", step.name, err)
+		}
+		row, ok := readValidator(t, database, key)
+		if !ok || row.epoch != step.want.epoch || row.start != step.want.start || row.end != step.want.end {
+			t.Errorf("%s: row = %+v, want epoch %d, shard group %d-%d", step.name, row, step.want.epoch, step.want.start, step.want.end)
+		}
+	}
+}
+
+// TestUpsertValidator_OlderEpochDoesNotMoveShardGroup: across the two sources, the
+// shard group of the later epoch stays, whichever source wrote it, and the indexer's
+// roster never touches the consensus status vnhealth recorded.
+func TestUpsertValidator_OlderEpochDoesNotMoveShardGroup(t *testing.T) {
+	database := connectForReadTests(t)
+	ctx := context.Background()
+	const key = "10780fe1b4d31f8350e4b881dccd8f8210ce056050ac6dd8cca88ca16710b044"
+
+	if err := database.UpsertValidatorHealth(ctx, ValidatorHealth{
+		PublicKey:              key,
+		LastSeenEpoch:          ptr(uint64(11)),
+		ShardGroupStart:        ptr(uint32(129)),
+		ShardGroupEndInclusive: ptr(uint32(256)),
+		ConsensusStatus:        ptr("Running"),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// The indexer, an epoch behind the validator node.
+	if err := database.UpsertValidator(ctx, Validator{PublicKey: key, LastSeenEpoch: 10, ShardGroupStart: 1, ShardGroupEndInclusive: 128}); err != nil {
+		t.Fatal(err)
+	}
+	row, _ := readValidator(t, database, key)
+	if row.epoch != 11 || row.start != 129 || row.end != 256 || statusOf(row) != "Running" {
+		t.Errorf("row = epoch %d, shard group %d-%d, %s; want the validator node's epoch 11, 129-256, Running",
+			row.epoch, row.start, row.end, statusOf(row))
+	}
+	// The indexer, caught up.
+	if err := database.UpsertValidator(ctx, Validator{PublicKey: key, LastSeenEpoch: 12, ShardGroupStart: 1, ShardGroupEndInclusive: 128}); err != nil {
+		t.Fatal(err)
+	}
+	row, _ = readValidator(t, database, key)
+	if row.epoch != 12 || row.start != 1 || row.end != 128 || statusOf(row) != "Running" {
+		t.Errorf("row = epoch %d, shard group %d-%d, %s; want the indexer's epoch 12, 1-128, and the status kept",
+			row.epoch, row.start, row.end, statusOf(row))
 	}
 }
 
@@ -271,21 +491,18 @@ func TestUpsertValidatorHealth_MergesWithoutClobberingOtherSourcesFields(t *test
 // other tests in this file - SKIPS rather than failing the suite or fabricating a
 // pass.
 func TestBurnClaimRowMethods_AgainstRealPostgres(t *testing.T) {
-	dsn := os.Getenv("TEST_POSTGRES_DSN")
-	if dsn == "" {
-		dsn = "postgres://tari_ootle_explorer:tari_ootle_explorer@localhost:5432/tari_ootle_explorer?sslmode=disable"
-	}
+	dsn := requireTestDSN(t)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 
 	database, err := Connect(ctx, dsn)
 	if err != nil {
-		t.Skipf("SKIP: no reachable Postgres to test real burn_claims row methods against (tried %s): %v", dsn, err)
+		t.Skipf("SKIP: no reachable Postgres to test real burn_claims row methods against (TEST_POSTGRES_DSN): %v", err)
 	}
 	defer database.Close()
 
-	if _, err := database.Pool.Exec(ctx, `DROP TABLE IF EXISTS schema_migrations, ootle_blocks, validators, burn_claims, template_registry CASCADE`); err != nil {
+	if err := dbtest.Reset(ctx, database.Pool); err != nil {
 		t.Fatalf("cleanup before test: %v", err)
 	}
 	if err := database.Migrate(ctx); err != nil {
@@ -306,6 +523,27 @@ func TestBurnClaimRowMethods_AgainstRealPostgres(t *testing.T) {
 	// overlapping height ranges by design.
 	if err := database.InsertPendingBurnClaim(ctx, b1); err != nil {
 		t.Fatalf("InsertPendingBurnClaim(b1) [re-insert]: %v", err)
+	}
+	// A second kernel committing to b1's commitment, or b1's kernel with another
+	// commitment, is not recorded, and says so with ErrBurnConflict - never a
+	// constraint violation, which would stop the scanner at it on every pass.
+	for _, tc := range []struct {
+		name string
+		b    BurnClaim
+		want string
+	}{
+		{"commitment under another kernel", BurnClaim{L1BurnTxHash: "kernel-cc", Commitment: "commit-aa", BurnHeight: 3000},
+			"burn kernel kernel-cc commits to commit-aa, which is recorded under burn kernel kernel-aa"},
+		{"kernel with another commitment", BurnClaim{L1BurnTxHash: "kernel-aa", Commitment: "commit-cc", BurnHeight: 3000},
+			"burn kernel kernel-aa is recorded with commitment commit-aa, not commit-cc"},
+		// Both rows conflict: the one with this kernel is named.
+		{"kernel and commitment of two burns", BurnClaim{L1BurnTxHash: "kernel-aa", Commitment: "commit-bb", BurnHeight: 3000},
+			"burn kernel kernel-aa is recorded with commitment commit-aa, not commit-bb"},
+	} {
+		err := database.InsertPendingBurnClaim(ctx, tc.b)
+		if !errors.Is(err, ErrBurnConflict) || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%s: InsertPendingBurnClaim() error = %v, want ErrBurnConflict: %s", tc.name, err, tc.want)
+		}
 	}
 
 	pending, err := database.ListBurnClaimsByStatus(ctx, "pending")
@@ -373,6 +611,21 @@ func TestBurnClaimRowMethods_AgainstRealPostgres(t *testing.T) {
 	if len(remaining) != 0 {
 		t.Errorf("remaining pending = %d, want 0", len(remaining))
 	}
+
+	// 'stuck' is an alert, not a final state: a stuck burn whose claim appears later
+	// (internal/burnclaim rechecks stuck burns) moves to 'claimed'.
+	lateClaim := claimedAt.Add(time.Hour)
+	if err := database.MarkBurnClaimed(ctx, "commit-bb", lateClaim); err != nil {
+		t.Fatalf("MarkBurnClaimed(stuck row): %v", err)
+	}
+	var lateStatus string
+	var lateClaimedAt *time.Time
+	if err := database.Pool.QueryRow(ctx, `SELECT status, claimed_at FROM burn_claims WHERE l1_burn_tx_hash = $1`, "kernel-bb").Scan(&lateStatus, &lateClaimedAt); err != nil {
+		t.Fatalf("query stuck row after claim: %v", err)
+	}
+	if lateStatus != "claimed" || lateClaimedAt == nil || !lateClaimedAt.Equal(lateClaim) {
+		t.Errorf("stuck row after MarkBurnClaimed: status %q, claimed_at %v; want claimed at %v", lateStatus, lateClaimedAt, lateClaim)
+	}
 }
 
 // TestUpsertTemplateRegistryMetadata_MergesWithoutClobberingOtherSourcesFields is the
@@ -389,21 +642,18 @@ func TestBurnClaimRowMethods_AgainstRealPostgres(t *testing.T) {
 // Gated behind a reachable real Postgres exactly like this file's other live tests -
 // SKIPS rather than failing the suite or fabricating a pass.
 func TestUpsertTemplateRegistryMetadata_MergesWithoutClobberingOtherSourcesFields(t *testing.T) {
-	dsn := os.Getenv("TEST_POSTGRES_DSN")
-	if dsn == "" {
-		dsn = "postgres://tari_ootle_explorer:tari_ootle_explorer@localhost:5432/tari_ootle_explorer?sslmode=disable"
-	}
+	dsn := requireTestDSN(t)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 
 	database, err := Connect(ctx, dsn)
 	if err != nil {
-		t.Skipf("SKIP: no reachable Postgres to test real upsert merge semantics against (tried %s): %v", dsn, err)
+		t.Skipf("SKIP: no reachable Postgres to test real upsert merge semantics against (TEST_POSTGRES_DSN): %v", err)
 	}
 	defer database.Close()
 
-	if _, err := database.Pool.Exec(ctx, `DROP TABLE IF EXISTS schema_migrations, ootle_blocks, validators, burn_claims, template_registry CASCADE`); err != nil {
+	if err := dbtest.Reset(ctx, database.Pool); err != nil {
 		t.Fatalf("cleanup before test: %v", err)
 	}
 	if err := database.Migrate(ctx); err != nil {
@@ -508,25 +758,114 @@ func TestUpsertTemplateRegistryMetadata_MergesWithoutClobberingOtherSourcesField
 	}
 
 	// Finally: a brand-new template_address internal/registry observes before
-	// internal/explorer ever does must insert cleanly with placeholder defaults for
-	// the NOT NULL catalogue columns, not fail the insert.
+	// internal/explorer ever does gets no row while any NOT NULL catalogue column is
+	// unknown: a placeholder ("" or 0) would show as data.
 	const newAddr = "0000000000000000000000000000000000000000000000000000000000000002"
 	newCodeSize := int64(324798)
+	for _, partial := range []TemplateRegistryMetadataEntry{
+		{TemplateAddress: newAddr, CodeSize: &newCodeSize},
+		{TemplateAddress: newAddr, TemplateName: ptr("Faucet"), AuthorPublicKey: ptr("00"), BinaryHash: ptr("bh"), CodeSize: &newCodeSize},
+		{TemplateAddress: newAddr, TemplateName: ptr("Faucet"), AuthorPublicKey: ptr("00"), AtEpoch: ptr(uint64(7)), IsFeatured: ptr(true)},
+	} {
+		if err := database.UpsertTemplateRegistryMetadata(ctx, partial); err != nil {
+			t.Fatalf("UpsertTemplateRegistryMetadata() [new template_address, partial] error = %v", err)
+		}
+		var n int
+		if err := database.Pool.QueryRow(ctx, `SELECT count(*) FROM template_registry WHERE template_address = $1`, newAddr).Scan(&n); err != nil {
+			t.Fatalf("count rows: %v", err)
+		}
+		if n != 0 {
+			t.Fatalf("a partial entry for an unknown template wrote a row, want none")
+		}
+	}
+
+	// With every catalogue column known it inserts, as given; an is_featured it does
+	// not know is false, "not known to be featured".
 	if err := database.UpsertTemplateRegistryMetadata(ctx, TemplateRegistryMetadataEntry{
 		TemplateAddress: newAddr,
+		TemplateName:    ptr("Faucet"),
+		AuthorPublicKey: ptr("00"),
+		BinaryHash:      ptr("bh"),
+		AtEpoch:         ptr(uint64(0)),
 		CodeSize:        &newCodeSize,
 	}); err != nil {
-		t.Fatalf("UpsertTemplateRegistryMetadata() [new template_address, partial] error = %v", err)
+		t.Fatalf("UpsertTemplateRegistryMetadata() [new template_address, complete] error = %v", err)
 	}
 	var newName, newAuthor, newBinaryHash string
 	var newAtEpoch int64
+	var newIsFeatured bool
 	err = database.Pool.QueryRow(ctx,
-		`SELECT template_name, author_public_key, binary_hash, at_epoch FROM template_registry WHERE template_address = $1`, newAddr,
-	).Scan(&newName, &newAuthor, &newBinaryHash, &newAtEpoch)
+		`SELECT template_name, author_public_key, binary_hash, at_epoch, code_size, is_featured FROM template_registry WHERE template_address = $1`, newAddr,
+	).Scan(&newName, &newAuthor, &newBinaryHash, &newAtEpoch, &gotCodeSize, &newIsFeatured)
 	if err != nil {
 		t.Fatalf("query newly-inserted row: %v", err)
 	}
-	if newName != "" || newAuthor != "" || newBinaryHash != "" || newAtEpoch != 0 {
-		t.Errorf("new row = name=%q author=%q binary_hash=%q at_epoch=%d, want all empty/0 placeholders", newName, newAuthor, newBinaryHash, newAtEpoch)
+	if newName != "Faucet" || newAuthor != "00" || newBinaryHash != "bh" || newAtEpoch != 0 ||
+		gotCodeSize == nil || *gotCodeSize != newCodeSize || newIsFeatured {
+		t.Errorf("new row = name=%q author=%q binary_hash=%q at_epoch=%d code_size=%v is_featured=%v, want the values given and is_featured false",
+			newName, newAuthor, newBinaryHash, newAtEpoch, gotCodeSize, newIsFeatured)
+	}
+
+	// On a stored row, an entry of nil members changes nothing, and a member given as
+	// a zero value replaces the stored one.
+	readAll := func() string {
+		t.Helper()
+		var row string
+		if err := database.Pool.QueryRow(ctx, `SELECT row_to_json(t)::text FROM (
+			SELECT template_name, author_public_key, binary_hash, at_epoch, metadata_hash,
+				author_friendly_name, code_size, is_featured, metadata, definition
+			FROM template_registry WHERE template_address = $1) t`, addr).Scan(&row); err != nil {
+			t.Fatalf("read row: %v", err)
+		}
+		return row
+	}
+	before := readAll()
+	if err := database.UpsertTemplateRegistryMetadata(ctx, TemplateRegistryMetadataEntry{TemplateAddress: addr}); err != nil {
+		t.Fatalf("UpsertTemplateRegistryMetadata() [nil members] error = %v", err)
+	}
+	if after := readAll(); after != before {
+		t.Errorf("an entry of nil members changed the row:\n got %s\nwant %s", after, before)
+	}
+	if err := database.UpsertTemplateRegistryMetadata(ctx, TemplateRegistryMetadataEntry{
+		TemplateAddress: addr,
+		AtEpoch:         ptr(uint64(0)),
+		CodeSize:        ptr(int64(0)),
+		IsFeatured:      ptr(false),
+	}); err != nil {
+		t.Fatalf("UpsertTemplateRegistryMetadata() [zero values] error = %v", err)
+	}
+	err = database.Pool.QueryRow(ctx,
+		`SELECT template_name, at_epoch, code_size, is_featured FROM template_registry WHERE template_address = $1`, addr,
+	).Scan(&gotName, &gotAtEpoch, &gotCodeSize, &gotIsFeatured)
+	if err != nil {
+		t.Fatalf("query row after zero values: %v", err)
+	}
+	if gotName != "TariStableCoin" || gotAtEpoch != 0 || gotCodeSize == nil || *gotCodeSize != 0 || gotIsFeatured {
+		t.Errorf("row = name=%q at_epoch=%d code_size=%v is_featured=%v, want the name kept and the zero values given",
+			gotName, gotAtEpoch, gotCodeSize, gotIsFeatured)
+	}
+}
+
+// TestConnect_UnparsableDSNErrorQuotesNoneOfIt confirms a DSN that does not parse
+// gives an error with none of the DSN in it. pgx's own message quotes the DSN and
+// masks its password only best effort: here it would keep "s3cret-tail", the half of
+// a password with an unquoted space. No Postgres is needed: parsing fails first.
+func TestConnect_UnparsableDSNErrorQuotesNoneOfIt(t *testing.T) {
+	for _, dsn := range []string{
+		"host=127.0.0.1 user=alice password=hunter2 s3cret-tail",
+		"postgres://alice:s3cret-tail@127.0.0.1:notaport/db",
+	} {
+		_, err := Connect(context.Background(), dsn)
+		if err == nil {
+			t.Fatalf("Connect(%q) error = nil, want a parse error", dsn)
+		}
+		for _, leak := range []string{"s3cret-tail", "hunter2", "alice", "127.0.0.1"} {
+			if strings.Contains(err.Error(), leak) {
+				t.Errorf("Connect() error %q contains %q", err, leak)
+			}
+		}
+		if !strings.Contains(err.Error(), "does not parse") {
+			t.Errorf("Connect() error = %q, want it to say the DSN does not parse", err)
+		}
 	}
 }

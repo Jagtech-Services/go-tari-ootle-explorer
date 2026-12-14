@@ -9,71 +9,17 @@ import (
 )
 
 // This file adds the read-side query methods internal/server (this dispatch) needs
-// against the ootle_blocks/validators/burn_claims/template_registry tables - the
+// against the validators/burn_claims/template_registry tables - the
 // read-side counterpart to rows.go's write-side upsert methods. Per DISPATCH_BRIEF.md:
 // no read/list methods existed before this dispatch, since internal/server is the
 // first actual consumer of reads against these tables (every earlier subsystem only
-// ever wrote).
-
-// ---- ootle_blocks ----
-
-// ListOotleBlocks returns up to limit ootle_blocks rows with height < beforeHeight,
-// ordered by height DESC (most recent first). This is the same "before cursor +
-// DESC order" pagination shape go-tari-explorer's own blocks list uses for its HTMX
-// "load more" pattern (see internal/server) - pass math.MaxInt64 as beforeHeight for
-// the first page.
-func (d *DB) ListOotleBlocks(ctx context.Context, beforeHeight int64, limit int) ([]OotleBlock, error) {
-	rows, err := d.Pool.Query(ctx, `
-		SELECT block_id, height, epoch, "timestamp", command_count
-		FROM ootle_blocks
-		WHERE height < $1
-		ORDER BY height DESC
-		LIMIT $2
-	`, beforeHeight, limit)
-	if err != nil {
-		return nil, fmt.Errorf("db: list ootle blocks: %w", err)
-	}
-	defer rows.Close()
-
-	var out []OotleBlock
-	for rows.Next() {
-		b, err := scanOotleBlock(rows)
-		if err != nil {
-			return nil, fmt.Errorf("db: list ootle blocks: scan: %w", err)
-		}
-		out = append(out, b)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("db: list ootle blocks: %w", err)
-	}
-	return out, nil
-}
-
-// GetOotleBlock returns a single ootle_blocks row by block_id. Returns an error
-// wrapping pgx.ErrNoRows (via errors.Is) if no such row exists.
-func (d *DB) GetOotleBlock(ctx context.Context, blockID string) (OotleBlock, error) {
-	row := d.Pool.QueryRow(ctx, `
-		SELECT block_id, height, epoch, "timestamp", command_count
-		FROM ootle_blocks WHERE block_id = $1
-	`, blockID)
-	b, err := scanOotleBlock(row)
-	if err != nil {
-		return OotleBlock{}, fmt.Errorf("db: get ootle block %s: %w", blockID, err)
-	}
-	return b, nil
-}
+// ever wrote). The epoch_checkpoints reads are in checkpoints.go.
 
 // rowScanner is the subset of pgx.Row/pgx.Rows both interfaces share, letting the
 // scanOne* helpers below serve both a single-row (QueryRow) and multi-row (Query)
 // caller without duplicating the column list.
 type rowScanner interface {
 	Scan(dest ...any) error
-}
-
-func scanOotleBlock(s rowScanner) (OotleBlock, error) {
-	var b OotleBlock
-	err := s.Scan(&b.BlockID, &b.Height, &b.Epoch, &b.Timestamp, &b.CommandCount)
-	return b, err
 }
 
 // ---- validators ----
@@ -85,8 +31,9 @@ func scanOotleBlock(s rowScanner) (OotleBlock, error) {
 // last_checked_at displayed alongside the roster fields.
 //
 // JSON tags below (snake_case, matching this table's own column names) exist for
-// internal/server's GET /api/validators - see db.OotleBlock's own doc comment
-// (rows.go) for why (same reasoning, first direct-marshal consumer of this struct).
+// internal/server's GET /api/validators, which marshals this struct directly rather
+// than through an HTML view adapter, so a JSON caller gets stable, conventional key
+// names instead of encoding/json's bare Go identifiers.
 type ValidatorRow struct {
 	PublicKey              string    `json:"public_key"`
 	LastSeenEpoch          uint64    `json:"last_seen_epoch"`
@@ -106,7 +53,7 @@ func scanValidatorRow(s rowScanner) (ValidatorRow, error) {
 // public_key ASC (most recently active first, stable tie-break) - the full roster
 // view GET /validators (DISPATCH_BRIEF.md) needs. The validators table only ever
 // holds ONE row per validator (see rows.go's Validator doc comment) - unlike
-// ootle_blocks/burn_claims/template_registry, a real-world roster (dozens to low
+// epoch_checkpoints/burn_claims/template_registry, a real-world roster (dozens to low
 // hundreds of validators) is small enough that this has no pagination cursor for v1.
 func (d *DB) ListValidators(ctx context.Context) ([]ValidatorRow, error) {
 	rows, err := d.Pool.Query(ctx, `

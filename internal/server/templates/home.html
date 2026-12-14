@@ -1,6 +1,6 @@
 {{define "content"}}
 <h2>Dashboard</h2>
-<p class="empty-note">Calm, liveness-focused view - see /blocks, /validators, /burn-claims, /templates for full history.</p>
+<p class="empty-note">Calm, liveness-focused view - see /checkpoints, /validators, /burn-claims, /templates for full history.</p>
 
 {{if .StuckBurnClaims}}
 <div class="stuck-banner">
@@ -32,21 +32,21 @@
 </div>
 
 <div class="panel">
-    <h3>Recent Blocks</h3>
-    {{if .BlocksError}}
-    <p class="error-note">{{.BlocksError}}</p>
-    {{else if not .Blocks}}
-    <p class="empty-note">No blocks observed yet.</p>
+    <h3>Latest Checkpoint of Each Shard Group</h3>
+    {{if .CheckpointsError}}
+    <p class="error-note">{{.CheckpointsError}}</p>
+    {{else if not .Checkpoints}}
+    <p class="empty-note">No epoch checkpoints recorded yet.</p>
     {{else}}
     <table>
-        <thead><tr><th>Height</th><th>Epoch</th><th>Block ID</th><th>Observed At</th><th>Commands</th></tr></thead>
+        <thead><tr><th>Shard Group</th><th>Epoch</th><th>Checkpoint SHA-256</th><th>First Seen</th></tr></thead>
         <tbody>
-        {{range .Blocks}}
-        <tr><td>{{.Height}}</td><td>{{.Epoch}}</td><td>{{.BlockID}}</td><td>{{.TimeString}}</td><td>{{.CommandCount}}</td></tr>
+        {{range .Checkpoints}}
+        <tr><td>{{.ShardGroupDisplay}}</td><td>{{.Epoch}}{{if .EpochsBehind}} <span class="behind-note">({{.EpochsBehind}} epoch(s) behind)</span>{{end}}</td><td>{{.CheckpointSHA256}}</td><td>{{.FirstSeenAtDisplay}}</td></tr>
         {{end}}
         </tbody>
     </table>
-    <p><a href="/blocks">View all blocks &raquo;</a></p>
+    <p><a href="/checkpoints">View all checkpoints &raquo;</a></p>
     {{end}}
 </div>
 

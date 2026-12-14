@@ -3,22 +3,45 @@ package db
 import (
 	"context"
 	"errors"
-	"math"
 	"os"
 	"testing"
 	"time"
 
 	"github.com/jackc/pgx/v5"
+
+	"github.com/Jagtech-Services/go-tari-ootle-explorer/internal/dbtest"
 )
 
-// testDSN mirrors db_test.go's own DSN resolution (TEST_POSTGRES_DSN override, else
-// the documented local-dev default) - kept as a small helper here purely to avoid
-// repeating the same six lines across every test in this file.
+// testDSN is the database this package's Postgres tests run against:
+// TEST_POSTGRES_DSN, or "" when it is unset. There is no default: the tests drop every
+// table (dbtest.Reset), so they must never fall back to a database the binaries may
+// use, such as config.DefaultPostgresDSN's.
 func testDSN() string {
-	if dsn := os.Getenv("TEST_POSTGRES_DSN"); dsn != "" {
-		return dsn
+	return os.Getenv("TEST_POSTGRES_DSN")
+}
+
+// requireTestDSN returns testDSN, skipping the test when TEST_POSTGRES_DSN is unset.
+// An empty DSN must not reach Connect: pgx would fill it from the PG* variables and
+// its own defaults.
+func requireTestDSN(t *testing.T) string {
+	t.Helper()
+	dsn := testDSN()
+	if dsn == "" {
+		t.Skip("SKIP: TEST_POSTGRES_DSN is not set; the Postgres tests run only against the database it names")
 	}
-	return "postgres://tari_ootle_explorer:tari_ootle_explorer@localhost:5432/tari_ootle_explorer?sslmode=disable"
+	return dsn
+}
+
+// TestTestDSN_HasNoDefault: with TEST_POSTGRES_DSN unset there is no database to test
+// against, in particular not the binaries' default one.
+func TestTestDSN_HasNoDefault(t *testing.T) {
+	t.Setenv("TEST_POSTGRES_DSN", "")
+	if err := os.Unsetenv("TEST_POSTGRES_DSN"); err != nil {
+		t.Fatal(err)
+	}
+	if dsn := testDSN(); dsn != "" {
+		t.Fatal("testDSN() with TEST_POSTGRES_DSN unset is not empty: the tests would drop the tables of a database nobody named")
+	}
 }
 
 // connectForReadTests connects and migrates a clean-slate database, skipping the
@@ -28,75 +51,23 @@ func testDSN() string {
 func connectForReadTests(t *testing.T) *DB {
 	t.Helper()
 
-	dsn := testDSN()
+	dsn := requireTestDSN(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 
 	database, err := Connect(ctx, dsn)
 	if err != nil {
-		t.Skipf("SKIP: no reachable Postgres to test real read methods against (tried %s): %v", dsn, err)
+		t.Skipf("SKIP: no reachable Postgres (TEST_POSTGRES_DSN) to test real read methods against: %v", err)
 	}
 	t.Cleanup(database.Close)
 
-	if _, err := database.Pool.Exec(ctx, `DROP TABLE IF EXISTS schema_migrations, ootle_blocks, validators, burn_claims, template_registry CASCADE`); err != nil {
+	if err := dbtest.Reset(ctx, database.Pool); err != nil {
 		t.Fatalf("cleanup before test: %v", err)
 	}
 	if err := database.Migrate(ctx); err != nil {
 		t.Fatalf("Migrate() error = %v", err)
 	}
 	return database
-}
-
-// TestListAndGetOotleBlocks_AgainstRealPostgres is the real, live-Postgres proof for
-// this dispatch's ootle_blocks read methods: ListOotleBlocks' before-cursor + DESC
-// pagination (mirroring go-tari-explorer's own blocks-list HTMX "load more" shape -
-// see DISPATCH_BRIEF.md) and GetOotleBlock's single-row lookup, including its
-// pgx.ErrNoRows behavior for an unknown block_id.
-func TestListAndGetOotleBlocks_AgainstRealPostgres(t *testing.T) {
-	database := connectForReadTests(t)
-	ctx := context.Background()
-
-	for i, height := range []uint64{10, 20, 30} {
-		if err := database.UpsertOotleBlock(ctx, OotleBlock{
-			BlockID:      "block-" + string(rune('a'+i)),
-			Height:       height,
-			Epoch:        100,
-			Timestamp:    1000 + int64(height),
-			CommandCount: int32(i),
-		}); err != nil {
-			t.Fatalf("UpsertOotleBlock(height=%d): %v", height, err)
-		}
-	}
-
-	// First page (before=MaxInt64, limit=2): highest heights first.
-	page1, err := database.ListOotleBlocks(ctx, math.MaxInt64, 2)
-	if err != nil {
-		t.Fatalf("ListOotleBlocks(first page): %v", err)
-	}
-	if len(page1) != 2 || page1[0].Height != 30 || page1[1].Height != 20 {
-		t.Fatalf("page1 = %+v, want heights [30, 20] in DESC order", page1)
-	}
-
-	// Second page, cursored off the last row of page 1.
-	page2, err := database.ListOotleBlocks(ctx, int64(page1[len(page1)-1].Height), 2)
-	if err != nil {
-		t.Fatalf("ListOotleBlocks(second page): %v", err)
-	}
-	if len(page2) != 1 || page2[0].Height != 10 {
-		t.Fatalf("page2 = %+v, want exactly [height=10]", page2)
-	}
-
-	got, err := database.GetOotleBlock(ctx, "block-a")
-	if err != nil {
-		t.Fatalf("GetOotleBlock(block-a): %v", err)
-	}
-	if got.Height != 10 || got.Epoch != 100 {
-		t.Errorf("GetOotleBlock(block-a) = %+v, want height=10 epoch=100", got)
-	}
-
-	if _, err := database.GetOotleBlock(ctx, "does-not-exist"); !errors.Is(err, pgx.ErrNoRows) {
-		t.Errorf("GetOotleBlock(unknown) error = %v, want wrapped pgx.ErrNoRows", err)
-	}
 }
 
 // TestListAndGetValidators_AgainstRealPostgres is the real, live-Postgres proof for

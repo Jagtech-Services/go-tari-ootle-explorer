@@ -1,7 +1,7 @@
 // Package server implements the v1 read-only HTTP UI for this repo's four data
-// surfaces (indexer-backed blocks/validators, validator health, burn-claim tracking,
-// and the community template registry mirror) - the last piece of AGENTS.md's v1
-// build order.
+// surfaces (indexer-backed epoch checkpoints and validators, validator health,
+// burn-claim tracking, and the community template registry mirror) - the last piece
+// of AGENTS.md's v1 build order.
 //
 // IMPORTANT: cmd/server (the only binary that constructs a Server) is READ-ONLY over
 // Postgres. It never polls tari_indexer, tari_validator_node, an L1 base node, or the
@@ -12,14 +12,24 @@
 //
 // Progressive disclosure (per AGENTS.md's durable UX convention, and
 // DISPATCH_BRIEF.md's explicit requirement for this dispatch): the home page (/)
-// stays calm and liveness-focused - recent blocks, a live validator/committee status
-// SUMMARY (not a full roster dump), recent template publishes, and any currently-
+// stays calm and liveness-focused - the latest checkpoint of each shard group, a live
+// validator/committee status SUMMARY (not a full roster dump), recent template
+// publishes, and any currently-
 // stuck burn claims (a stuck claim is itself a liveness-relevant signal, unlike
 // routine pending/claimed ones, so it belongs on the calm default view even though
 // the FULL burn-claims history does not). Comprehensive/noisy data - every burn claim
-// regardless of status, the full validator roster, the full template catalogue - is
-// collected in full (never filtered away) but lives in separate dedicated views
-// (/validators, /burn-claims, /templates), reachable via nav links.
+// regardless of status, every recorded checkpoint, the full validator roster, the
+// full template catalogue - is collected in full (never filtered away) but lives in
+// separate dedicated views (/checkpoints, /validators, /burn-claims, /templates),
+// reachable via nav links.
+//
+// # Blocks
+//
+// The explorer used to record a synthetic "block" per poll in ootle_blocks, derived
+// from a checkpoint header the v0.57 indexer no longer serves as JSON. It records
+// epoch checkpoints instead (internal/db.EpochCheckpoint), so /blocks redirects to
+// /checkpoints, and /blocks/partial and /api/blocks answer 410 Gone, naming the
+// replacement. Nothing reads or writes ootle_blocks any more.
 //
 // Same net/http + html/template + HTMX-via-CDN-script conventions as
 // go-tari-explorer's own internal/server (see that package's server.go/
@@ -33,8 +43,8 @@ import (
 	"embed"
 	"fmt"
 	"html/template"
+	"io"
 	"log"
-	"math"
 	"net/http"
 	"strconv"
 	"strings"
@@ -47,13 +57,14 @@ import (
 var templateFS embed.FS
 
 // PageSize is the number of rows returned per page/HTMX "load more" request on the
-// /blocks and /templates list views.
+// /checkpoints and /templates list views.
 const PageSize = 25
 
-// HomePageSampleSize is how many rows each of the home page's "recent" panels
-// (blocks, template publishes) shows - deliberately small, per this package's own
-// doc comment on progressive disclosure: the home page is a calm liveness snapshot,
-// not a comprehensive list.
+// HomePageSampleSize is how many rows the home page's "recent template publishes"
+// panel shows - deliberately small, per this package's own doc comment on
+// progressive disclosure: the home page is a calm liveness snapshot, not a
+// comprehensive list. Its checkpoints panel shows the latest checkpoint of every
+// shard group, one row each.
 const HomePageSampleSize = 10
 
 // funcs is the html/template FuncMap shared by every parsed template.
@@ -72,25 +83,28 @@ var funcs = template.FuncMap{
 // mockable-interface convention internal/explorer/internal/vnhealth already use for
 // their own dependencies.
 type Store interface {
-	ListOotleBlocks(ctx context.Context, beforeHeight int64, limit int) ([]db.OotleBlock, error)
+	ListEpochCheckpoints(ctx context.Context, after *db.CheckpointCursor, limit int) ([]db.EpochCheckpoint, error)
+	LatestEpochCheckpoints(ctx context.Context) ([]db.EpochCheckpoint, error)
 	ListValidators(ctx context.Context) ([]db.ValidatorRow, error)
 	GetLiveValidatorEpochSummary(ctx context.Context) (db.LiveValidatorEpochSummary, error)
 	ListBurnClaims(ctx context.Context, status string) ([]db.BurnClaim, error)
 	ListTemplateRegistry(ctx context.Context, before time.Time, limit int) ([]db.TemplateRegistryRow, error)
 }
 
+var _ Store = (*db.DB)(nil)
+
 // Server holds the dependencies needed to serve HTTP requests.
 type Server struct {
 	Store Store
 
-	homeTmpl          *template.Template
-	blocksListTmpl    *template.Template
-	blocksRowsTmpl    *template.Template
-	validatorsTmpl    *template.Template
-	burnClaimsTmpl    *template.Template
-	templatesListTmpl *template.Template
-	templatesRowsTmpl *template.Template
-	apiDocsTmpl       *template.Template
+	homeTmpl            *template.Template
+	checkpointsListTmpl *template.Template
+	checkpointsRowsTmpl *template.Template
+	validatorsTmpl      *template.Template
+	burnClaimsTmpl      *template.Template
+	templatesListTmpl   *template.Template
+	templatesRowsTmpl   *template.Template
+	apiDocsTmpl         *template.Template
 }
 
 // New parses the embedded templates and constructs a Server. Returns an error if the
@@ -101,13 +115,13 @@ func New(store Store) (*Server, error) {
 	if err != nil {
 		return nil, fmt.Errorf("server: parse home templates: %w", err)
 	}
-	blocksListTmpl, err := template.New("layout.html").Funcs(funcs).ParseFS(templateFS, "templates/layout.html", "templates/blocks_list.html")
+	checkpointsListTmpl, err := template.New("layout.html").Funcs(funcs).ParseFS(templateFS, "templates/layout.html", "templates/checkpoints_list.html")
 	if err != nil {
-		return nil, fmt.Errorf("server: parse blocks list templates: %w", err)
+		return nil, fmt.Errorf("server: parse checkpoints list templates: %w", err)
 	}
-	blocksRowsTmpl, err := template.New("rows-only").Funcs(funcs).ParseFS(templateFS, "templates/blocks_list.html")
+	checkpointsRowsTmpl, err := template.New("rows-only").Funcs(funcs).ParseFS(templateFS, "templates/checkpoints_list.html")
 	if err != nil {
-		return nil, fmt.Errorf("server: parse blocks rows template: %w", err)
+		return nil, fmt.Errorf("server: parse checkpoints rows template: %w", err)
 	}
 	validatorsTmpl, err := template.New("layout.html").Funcs(funcs).ParseFS(templateFS, "templates/layout.html", "templates/validators_list.html")
 	if err != nil {
@@ -135,15 +149,15 @@ func New(store Store) (*Server, error) {
 	}
 
 	return &Server{
-		Store:             store,
-		homeTmpl:          homeTmpl,
-		blocksListTmpl:    blocksListTmpl,
-		blocksRowsTmpl:    blocksRowsTmpl,
-		validatorsTmpl:    validatorsTmpl,
-		burnClaimsTmpl:    burnClaimsTmpl,
-		templatesListTmpl: templatesListTmpl,
-		templatesRowsTmpl: templatesRowsTmpl,
-		apiDocsTmpl:       apiDocsTmpl,
+		Store:               store,
+		homeTmpl:            homeTmpl,
+		checkpointsListTmpl: checkpointsListTmpl,
+		checkpointsRowsTmpl: checkpointsRowsTmpl,
+		validatorsTmpl:      validatorsTmpl,
+		burnClaimsTmpl:      burnClaimsTmpl,
+		templatesListTmpl:   templatesListTmpl,
+		templatesRowsTmpl:   templatesRowsTmpl,
+		apiDocsTmpl:         apiDocsTmpl,
 	}, nil
 }
 
@@ -153,8 +167,10 @@ func New(store Store) (*Server, error) {
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /", s.handleHome)
-	mux.HandleFunc("GET /blocks", s.handleBlocksList)
-	mux.HandleFunc("GET /blocks/partial", s.handleBlocksPartial)
+	mux.HandleFunc("GET /checkpoints", s.handleCheckpointsList)
+	mux.HandleFunc("GET /checkpoints/partial", s.handleCheckpointsPartial)
+	mux.HandleFunc("GET /blocks", s.handleBlocksMoved)
+	mux.HandleFunc("GET /blocks/partial", s.handleBlocksPartialGone)
 	mux.HandleFunc("GET /validators", s.handleValidators)
 	mux.HandleFunc("GET /burn-claims", s.handleBurnClaims)
 	mux.HandleFunc("GET /templates", s.handleTemplatesList)
@@ -166,7 +182,8 @@ func (s *Server) Handler() http.Handler {
 	// routes above (a user-clarified design decision, per
 	// DISPATCH_BRIEF_JSON_API.md). None of the HTML routes registered above are
 	// touched by this.
-	mux.HandleFunc("GET /api/blocks", s.handleAPIBlocks)
+	mux.HandleFunc("GET /api/checkpoints", s.handleAPICheckpoints)
+	mux.HandleFunc("GET /api/blocks", s.handleAPIBlocksGone)
 	mux.HandleFunc("GET /api/validators", s.handleAPIValidators)
 	mux.HandleFunc("GET /api/burn-claims", s.handleAPIBurnClaims)
 	mux.HandleFunc("GET /api/templates", s.handleAPITemplates)
@@ -184,23 +201,103 @@ func (s *Server) Handler() http.Handler {
 
 // ---- view adapters (presentation-only, keep db package free of display concerns) ----
 
-type blockView struct {
-	db.OotleBlock
+type checkpointView struct {
+	db.EpochCheckpoint
+	// EpochsBehind is set on the home page's latest checkpoints only: see
+	// epochsBehind.
+	EpochsBehind uint64
 }
 
-// TimeString formats Timestamp (unix seconds - see db.OotleBlock's own doc comment
-// on why this is this repo's OWN observation time, not a real block-creation
-// timestamp) as a human-readable UTC string.
-func (b blockView) TimeString() string {
-	return time.Unix(b.Timestamp, 0).UTC().Format("2006-01-02 15:04:05 UTC")
+func (c checkpointView) ShardGroupDisplay() string {
+	return fmt.Sprintf("%d-%d", c.ShardGroupStart, c.ShardGroupEndInclusive)
 }
 
-func toBlockViews(blocks []db.OotleBlock) []blockView {
-	out := make([]blockView, len(blocks))
-	for i, b := range blocks {
-		out[i] = blockView{b}
+func (c checkpointView) NextEpochValidatorSetHashDisplay() string {
+	if c.NextEpochValidatorSetHash == nil || *c.NextEpochValidatorSetHash == "" {
+		return "-"
+	}
+	return *c.NextEpochValidatorSetHash
+}
+
+func (c checkpointView) FirstSeenAtDisplay() string {
+	return c.FirstSeenAt.UTC().Format("2006-01-02 15:04:05 UTC")
+}
+
+// Cursor is the row's position as checkpoints_list.html's "load more" button and
+// /api/checkpoints' ?after= take it: see formatCheckpointCursor.
+func (c checkpointView) Cursor() string {
+	return formatCheckpointCursor(c.EpochCheckpoint)
+}
+
+func toCheckpointViews(checkpoints []db.EpochCheckpoint) []checkpointView {
+	out := make([]checkpointView, len(checkpoints))
+	for i, c := range checkpoints {
+		out[i] = checkpointView{EpochCheckpoint: c}
 	}
 	return out
+}
+
+// toLatestCheckpointViews is toCheckpointViews for db.LatestEpochCheckpoints' rows,
+// each marked with how many epochs it is behind the newest of them.
+func toLatestCheckpointViews(checkpoints []db.EpochCheckpoint) []checkpointView {
+	out := toCheckpointViews(checkpoints)
+	behind := epochsBehind(checkpoints)
+	for i := range out {
+		out[i].EpochsBehind = behind[i]
+	}
+	return out
+}
+
+// epochsBehind returns, for each of db.LatestEpochCheckpoints' rows, how many epochs
+// it is behind the newest of them. Those rows can be of different epochs: a shard
+// group whose latest recorded checkpoint is older than the others' keeps it, so a
+// reader must not take it for the current epoch's.
+func epochsBehind(latest []db.EpochCheckpoint) []uint64 {
+	var newest uint64
+	for _, c := range latest {
+		newest = max(newest, c.Epoch)
+	}
+	out := make([]uint64, len(latest))
+	for i, c := range latest {
+		out[i] = newest - c.Epoch
+	}
+	return out
+}
+
+// formatCheckpointCursor is a checkpoint's position in db.ListEpochCheckpoints'
+// order as a query parameter value: "<epoch>:<shard group start>-<shard group end
+// inclusive>", e.g. "1092:1-128".
+func formatCheckpointCursor(c db.EpochCheckpoint) string {
+	return fmt.Sprintf("%d:%d-%d", c.Epoch, c.ShardGroupStart, c.ShardGroupEndInclusive)
+}
+
+// parseCheckpointCursor parses formatCheckpointCursor's form. It refuses anything
+// else, including a shard group whose start is after its end.
+func parseCheckpointCursor(s string) (db.CheckpointCursor, error) {
+	epoch, group, ok := strings.Cut(s, ":")
+	if !ok {
+		return db.CheckpointCursor{}, fmt.Errorf("cursor %q is not <epoch>:<start>-<end>", s)
+	}
+	start, end, ok := strings.Cut(group, "-")
+	if !ok {
+		return db.CheckpointCursor{}, fmt.Errorf("cursor %q is not <epoch>:<start>-<end>", s)
+	}
+	e, err := strconv.ParseUint(epoch, 10, 64)
+	if err != nil {
+		return db.CheckpointCursor{}, fmt.Errorf("cursor %q: epoch: %w", s, err)
+	}
+	st, err := strconv.ParseUint(start, 10, 32)
+	if err != nil {
+		return db.CheckpointCursor{}, fmt.Errorf("cursor %q: shard group start: %w", s, err)
+	}
+	en, err := strconv.ParseUint(end, 10, 32)
+	if err != nil {
+		return db.CheckpointCursor{}, fmt.Errorf("cursor %q: shard group end: %w", s, err)
+	}
+	if st > en {
+		return db.CheckpointCursor{}, fmt.Errorf("cursor %q: shard group start is after its end", s)
+	}
+	return db.CheckpointCursor{Epoch: e, ShardGroupStart: uint32(st), ShardGroupEndInclusive: uint32(en)}, nil
 }
 
 type validatorView struct {
@@ -305,8 +402,8 @@ func toTemplateRegistryViews(entries []db.TemplateRegistryRow) []templateRegistr
 // three panels loaded fine.
 func (s *Server) handleHome(w http.ResponseWriter, r *http.Request) {
 	data := struct {
-		Blocks               []blockView
-		BlocksError          string
+		Checkpoints          []checkpointView
+		CheckpointsError     string
 		ValidatorSummary     db.LiveValidatorEpochSummary
 		ValidatorError       string
 		Templates            []templateRegistryView
@@ -315,12 +412,12 @@ func (s *Server) handleHome(w http.ResponseWriter, r *http.Request) {
 		StuckBurnClaimsError string
 	}{}
 
-	blocks, err := s.Store.ListOotleBlocks(r.Context(), math.MaxInt64, HomePageSampleSize)
+	checkpoints, err := s.Store.LatestEpochCheckpoints(r.Context())
 	if err != nil {
-		log.Printf("server: home: list ootle blocks: %v", err)
-		data.BlocksError = "unable to load recent blocks"
+		log.Printf("server: home: latest epoch checkpoints: %v", err)
+		data.CheckpointsError = "unable to load the latest checkpoints"
 	} else {
-		data.Blocks = toBlockViews(blocks)
+		data.Checkpoints = toLatestCheckpointViews(checkpoints)
 	}
 
 	summary, err := s.Store.GetLiveValidatorEpochSummary(r.Context())
@@ -352,40 +449,52 @@ func (s *Server) handleHome(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// handleBlocksList serves GET /blocks: the full, paginated ootle_blocks list (first
-// page), per DISPATCH_BRIEF.md's "GET /blocks — paginated ootle_blocks list (HTMX
-// 'load more')" requirement.
-func (s *Server) handleBlocksList(w http.ResponseWriter, r *http.Request) {
-	blocks, err := s.Store.ListOotleBlocks(r.Context(), math.MaxInt64, PageSize)
+// handleCheckpointsList serves GET /checkpoints: every recorded epoch checkpoint,
+// paginated (first page), newest epoch first and, within an epoch, in shard order.
+func (s *Server) handleCheckpointsList(w http.ResponseWriter, r *http.Request) {
+	checkpoints, err := s.Store.ListEpochCheckpoints(r.Context(), nil, PageSize)
 	if err != nil {
-		http.Error(w, "failed to load blocks", http.StatusInternalServerError)
-		log.Printf("server: list blocks: %v", err)
+		http.Error(w, "failed to load checkpoints", http.StatusInternalServerError)
+		log.Printf("server: list epoch checkpoints: %v", err)
 		return
 	}
-	data := struct{ Blocks []blockView }{Blocks: toBlockViews(blocks)}
-	if err := s.blocksListTmpl.Execute(w, data); err != nil {
-		log.Printf("server: render blocks list: %v", err)
+	data := struct{ Checkpoints []checkpointView }{Checkpoints: toCheckpointViews(checkpoints)}
+	if err := s.checkpointsListTmpl.Execute(w, data); err != nil {
+		log.Printf("server: render checkpoints list: %v", err)
 	}
 }
 
-// handleBlocksPartial serves the HTMX "load more" request for /blocks: the next page
-// of rows strictly below ?before=<height>, rendered without the surrounding page
-// layout.
-func (s *Server) handleBlocksPartial(w http.ResponseWriter, r *http.Request) {
-	before, err := strconv.ParseInt(r.URL.Query().Get("before"), 10, 64)
+// handleCheckpointsPartial serves the HTMX "load more" request for /checkpoints: the
+// next page of rows after ?after=<cursor> (see formatCheckpointCursor), rendered
+// without the surrounding page layout.
+func (s *Server) handleCheckpointsPartial(w http.ResponseWriter, r *http.Request) {
+	after, err := parseCheckpointCursor(r.URL.Query().Get("after"))
 	if err != nil {
-		http.Error(w, "invalid before parameter", http.StatusBadRequest)
+		http.Error(w, "invalid after parameter", http.StatusBadRequest)
 		return
 	}
-	blocks, err := s.Store.ListOotleBlocks(r.Context(), before, PageSize)
+	checkpoints, err := s.Store.ListEpochCheckpoints(r.Context(), &after, PageSize)
 	if err != nil {
-		http.Error(w, "failed to load blocks", http.StatusInternalServerError)
-		log.Printf("server: list blocks partial: %v", err)
+		http.Error(w, "failed to load checkpoints", http.StatusInternalServerError)
+		log.Printf("server: list epoch checkpoints partial: %v", err)
 		return
 	}
-	if err := s.blocksRowsTmpl.ExecuteTemplate(w, "rows", toBlockViews(blocks)); err != nil {
-		log.Printf("server: render blocks partial: %v", err)
+	if err := s.checkpointsRowsTmpl.ExecuteTemplate(w, "rows", toCheckpointViews(checkpoints)); err != nil {
+		log.Printf("server: render checkpoints partial: %v", err)
 	}
+}
+
+// handleBlocksMoved serves GET /blocks, the page that listed synthetic blocks: a
+// permanent redirect to /checkpoints (see this package's doc comment).
+func (s *Server) handleBlocksMoved(w http.ResponseWriter, r *http.Request) {
+	http.Redirect(w, r, "/checkpoints", http.StatusMovedPermanently)
+}
+
+// handleBlocksPartialGone serves GET /blocks/partial, the "load more" request of a
+// /blocks page loaded before the change: 410 Gone, since a redirect would put a whole
+// page in the table.
+func (s *Server) handleBlocksPartialGone(w http.ResponseWriter, r *http.Request) {
+	http.Error(w, "gone: this explorer records epoch checkpoints instead of blocks; see /checkpoints", http.StatusGone)
 }
 
 // handleValidators serves GET /validators: the full validator roster, per
@@ -476,14 +585,16 @@ func (s *Server) handleTemplatesPartial(w http.ResponseWriter, r *http.Request) 
 // heartbeat row somewhere - out of scope for this dispatch, see the dispatch
 // report). Always returns 200 - a degraded Postgres connection is reported in the
 // body, not via a non-200 status, since this is a liveness probe for the HTTP
-// process itself, not a readiness gate for the data behind it.
+// process itself, not a readiness gate for the data behind it. The query's error goes
+// to the log only: it can name the database's host, user and database.
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 	w.WriteHeader(http.StatusOK)
 
+	body := "ok (server process) - database: reachable\n"
 	if _, err := s.Store.GetLiveValidatorEpochSummary(r.Context()); err != nil {
-		fmt.Fprintf(w, "ok (server process) - database: degraded: %v\n", err)
-		return
+		log.Printf("server: health: database: %v", err)
+		body = "ok (server process) - database: degraded\n"
 	}
-	fmt.Fprintf(w, "ok (server process) - database: reachable\n")
+	_, _ = io.WriteString(w, body) // the client is gone if this fails
 }

@@ -15,28 +15,36 @@ working in this repository. Read this before making changes.
   validator/committee health, (3) L1→L2 burn-claim tracking, (4) community template registry
   mirror. Foundational/v1 scope — a working skeleton with real (not stub) core pieces for each
   surface, not the full eventual feature set.
-- **Module path:** `github.com/Snipa22/go-tari-ootle-explorer`
+- **Module path:** `github.com/Jagtech-Services/go-tari-ootle-explorer`
 - **Primary real upstream sources this repo talks to** (verify method names/shapes against
-  these live, don't guess — see "Primary source" below):
-  - `tari_indexer`'s REST API (default port varies by network config) — this is the PRIMARY
-    data source. Confirmed real routes as of tari-ootle commit `d89dc92` (2026-09-11):
-    `/network`, `/network/economics`, `/network/stats`, `/network/connections`, `/validators`,
-    `/substates/{fetch,watched,{substate_id}}`, `/transactions/{,dry-run,recent,{id},{id}/result,events,events/stream}`,
-    `/templates/{cached,watched,catalogue,catalogue/{addr},{addr}}`, `/non-fungibles`,
-    `/utxos/{,fetch,stream}`, `/transaction-receipts/{,{address}}`, `/resources/{xtr,tari,{addr}}`,
-    `/epoch-checkpoints/{,latest}`, `/events` (SSE), `/health`, `/ready`, `/identity`, `/info`.
-    Source: `applications/tari_indexer/src/rest_api/server.rs`.
-  - `tari_validator_node`'s JSON-RPC (`/json_rpc`) — SECONDARY source, used specifically for
-    committee/consensus health data the indexer's REST API doesn't surface: `get_committee`,
-    `get_all_vns`, `get_shard_key`, `get_consensus_status`, `get_epoch_manager_stats`,
-    `get_comms_stats`, `get_connections`, `get_identity`. Source:
+  these, don't guess — see "Primary source" below). The routes and methods below are the ones
+  this repo reads, checked against tari-ootle **v0.57.0**
+  (`015986c1e60e7303747b9ddf514d6f5de365bf3e`, 2026-11-27), the release go-tari-grpc-lib's
+  `ootle` packages mirror:
+  - `tari_indexer`'s REST API (upstream default `127.0.0.1:18300`) — the PRIMARY data source.
+    `GET /info` (the network check, before anything is written), `GET /validators`,
+    `GET /epoch-checkpoints/latest/shard-groups` and `GET /epoch-checkpoints` (per-shard
+    checkpoint history), `GET /templates/catalogue`, and `GET /substates/{substate_id}` (the
+    burn-claim tombstone lookup). No v0.57 indexer route serves blocks: the end-of-epoch
+    header inside a checkpoint is CBOR, which this repo does not decode. Router:
+    `applications/tari_indexer/src/rest_api/server.rs`.
+  - `tari_validator_node`'s JSON-RPC (`POST /json_rpc`, upstream default `127.0.0.1:18200`) —
+    SECONDARY source, for committee/consensus health the indexer doesn't serve:
+    `get_identity`, `get_consensus_status`, `get_epoch_manager_stats`, `get_all_vns`,
+    `get_comms_stats`, `get_connections`. Dispatcher:
     `applications/tari_validator_node/src/json_rpc/server.rs`.
-  - L1 base node (via `go-tari-grpc-lib`, same as `go-tari-explorer`) — only needed for the
-    burn-claim tracker's L1 side (watching burnt UTXOs). Reuse `go-tari-grpc-lib`, don't
-    re-implement a GRPC client.
-- **Depends on:** `go-tari-grpc-lib` (L1 GRPC types, for burn-claim's L1 side only).
+  - L1 base node gRPC (via `go-tari-grpc-lib`'s `tari_generated`, generated from Tari
+    `v6.3.0`, same as `go-tari-explorer`) — only needed for the burn-claim tracker's L1 side
+    (watching burn kernels). Reuse `go-tari-grpc-lib`, don't re-implement a GRPC client.
+- **Depends on:** `github.com/Jagtech-Services/go-tari-grpc-lib/v3`, pinned to an exact
+  version in `go.mod` (a pseudo-version until the release that carries the Ootle clients is
+  tagged): its `tari_generated` L1 gRPC types for burn-claim's L1 side, and its
+  `ootle/indexer` and `ootle/validatornode` clients for every Ootle call. Those clients track
+  one tari-ootle release (`ootle.UpstreamVersion`), checked against the Rust source by the
+  library's drift checks.
 - **Versioning note:** single-module repo — release-please `release-type: simple` (matches
-  `go-tari-explorer`'s convention, not `go-tari-tools`' per-path monorepo mode).
+  `go-tari-explorer`'s convention, not `go-tari-tools`' per-path monorepo mode). Before 1.0 a
+  breaking change bumps the minor version (`bump-minor-pre-major`, as in `taripay-gateway`).
 
 ## Primary source — read this before writing any indexer/validator client code
 
@@ -56,6 +64,34 @@ client call against the indexer REST API or validator JSON-RPC:
    this exact auth pattern for anything in this repo that needs to talk to a wallet daemon
    (none of v1 does yet; the MCP gateway follow-up project will).
 
+## Ootle safety rules
+
+People read this explorer as the truth about the network and about their burns, so a wrong
+answer is worse than none. These follow go-tari-grpc-lib's own rules for its Ootle clients
+(its `AGENTS.md`, and its `README.md`'s "Ootle clients" section):
+
+- Never read an error, a non-2xx answer, a timeout, or a truncated, oversize or malformed
+  answer as "not found", "empty", "claimed", "unclaimed" or any other final status. Such a
+  failure leaves every stored row as it was. Only `indexer.IsNotFound` (a 404 an indexer
+  handler answered) means "not found"; `indexer.IsRouteNotFound` (a 404 without the
+  indexer's error body) is a configuration error.
+- Never zero-fill a missing field: store NULL, or write nothing, never a placeholder 0 or "".
+- Never put a URL (or its userinfo, path or query), a token, a key, or a DSN with its password
+  in a log line, an error, an HTTP answer or test output. Identify endpoints by label
+  (`indexer`, `vn[0]`, ...). A bare `host:port` may appear: the library's transport errors
+  keep Go's own text, which can name the host and port dialled or the host name looked up
+  (the library documents this, and never adds userinfo, path or query), and an L1 gRPC error
+  can name the `host:port` dialled.
+- Only `jsonrpc.ErrNotSent` (`indexer.ErrNotSent` is the same error) proves a request was
+  never sent; its absence proves nothing.
+- Check that a source serves the configured Ootle network before writing anything it says,
+  and refuse one that serves another.
+- This repo submits no transaction. If it ever shows a transaction's outcome: only a
+  Finalized Commit settles it (and a fee-intent commit may or may not hold what the
+  transaction was built to do), an indexer's Rejected is only that indexer's own record, and
+  an indexer or validator-node Abort is not final until the network's epoch is more than 3
+  epochs past the transaction's `max_epoch`.
+
 ## Layout (target — build incrementally, don't front-load stub packages)
 
 - `internal/config` — env var / CLI flag resolution, **network-agnostic by design**: network
@@ -64,23 +100,73 @@ client call against the indexer REST API or validator JSON-RPC:
   Follow `go-tari-explorer/internal/config`'s pattern (flag > env var > default) and
   `tari-cli`'s `tari.config.toml` network-table shape (`[networks.<name>]`) as prior art for
   the multi-network config shape — a TOML file with per-network sections beats one flat env
-  var per field once more than one network is configured.
-- `internal/indexerclient` — REST client for the `tari_indexer` API surface above. Model on
-  `go-tari-explorer/internal/nodeclient`'s multi-host-with-failover pattern if multiple indexer
-  instances are ever configured, but v1 can be single-endpoint per network.
-- `internal/vnclient` — JSON-RPC client for validator-node health/committee endpoints.
+  var per field once more than one network is configured. Each network also has the Ootle
+  network its sources must serve (`-ootle-network`, `TARI_OOTLE_EXPLORER_OOTLE_NETWORK` or
+  `ootle_network`, else the network's own name when it is an Ootle network name):
+  `Config.ResolveOotleNetwork`, which fails rather than guess.
+- `internal/netcheck` — checks that the indexer serves that Ootle network (go-tari-grpc-lib's
+  `VerifyNetwork`) before anything it says is written, and again every few ticks while
+  following; retries only failures that can pass by themselves; logs the indexer's version,
+  and warns when it is not the release the library reads, without calling that a check.
+- `internal/libfixture` — test helper: a package's `testdata/v057` copies of go-tari-grpc-lib's
+  fixtures must match the pinned library byte for byte.
+- `internal/dbtest` — test helper: `Reset` drops every table the migrations create, so a
+  Postgres test starts from an empty database. It refuses a database whose name does not
+  contain `test`. A migration that adds a table must add it to `dbtest.Tables`;
+  `internal/db`'s tests fail until it does.
 - `internal/db` — Postgres access + embedded-SQL migration runner, same hand-rolled pattern as
   `go-tari-explorer/internal/db` (don't pull in golang-migrate for v1; the migration files are
-  already named in its convention so it's a drop-in swap later if ever needed).
-- `internal/explorer` — walks/polls the indexer for blocks, substates, transactions, template
-  catalogue entries, UTXO updates; upserts into Postgres. One-shot backfill + polling follow
-  modes, same shape as `go-tari-explorer/internal/indexer`.
-- `internal/vnhealth` — polls validator-node JSON-RPC for committee membership, consensus
-  status, connection counts; upserts into Postgres, keyed by validator identity + epoch.
-- `internal/burnclaim` — L1 side: watches L1 base-node for burn UTXOs (special-flagged, per
-  the tari-ootle README's manual burn/claim flow) via `go-tari-grpc-lib`. L2 side: watches the
-  indexer for claim transactions referencing a burn proof. Joins the two; flags a burn as
-  "stuck" once it's older than a configurable block-age threshold with no matching claim.
+  already named in its convention so it's a drop-in swap later if ever needed). Every binary
+  calls `Migrate` at startup; it holds a Postgres advisory lock while it migrates, so binaries
+  may start at once. Never change its lock key.
+- `internal/explorer` — polls the indexer through go-tari-grpc-lib's `ootle/indexer` client
+  for the validator roster, the latest epoch checkpoint of each shard group (after the
+  checkpoints that held its shards since the oldest of their last recorded ones, across
+  splits and merges, read per shard), and the template catalogue; upserts into Postgres.
+  One-shot backfill + polling follow modes,
+  same shape as `go-tari-explorer/internal/indexer`. The three steps of a pass run
+  independently. A checkpoint is recorded as the SHA-256 of its served CBOR, first seen wins;
+  the same checkpoint served with other bytes (`ErrCheckpointChanged`), or an indexer more
+  than one epoch behind what is recorded (`ErrIndexerBehind`), writes nothing for that step.
+  The catalogue cursor resets after any error, and the whole catalogue is read again every
+  60 passes.
+- `internal/vnhealth` — polls validator-node JSON-RPC (go-tari-grpc-lib's `ootle/validatornode`
+  client) for committee membership, consensus status, connection counts; upserts into Postgres,
+  keyed by validator identity + epoch. Skips, writing nothing, a node whose `get_identity` names
+  another Ootle network than `Config.ResolveOotleNetwork`'s. Names endpoints `vn[i]`, never by URL.
+- `internal/burnclaim` — L1 side: scans L1 base-node blocks for burn kernels via
+  `go-tari-grpc-lib`'s gRPC bindings. Every L1 host must report the Ootle network's byte
+  in `GetVersion` (the L1 and Ootle network bytes are the same values) before it is used:
+  checked at startup, before a host's first use and every 10 minutes; a host of another
+  network stops burnclaim. Each attempt at a host has its own deadline (`-l1-call-timeout`,
+  default 30s, for `GetTipInfo` and the network check; `-l1-blocks-timeout`, default 2m, for
+  each `GetBlocks` batch), and a host that misses it has failed like any other.
+  An answer to `GetBlocks` that is not exactly the blocks asked for
+  is that host's failure (a node behind the tip leaves out what it lacks, without an error):
+  the next host is asked, and the follow cursor never moves past a height whose block was not
+  read. A block read once can still be replaced by a reorg, so each follow tick also reads
+  again the `-reorg-window` heights (default 20) below the newest it has read; a deeper reorg
+  needs `-mode=scan` over its range. One valid
+  chain never holds a burn commitment twice (consensus rejects it), so a burn that conflicts
+  with a recorded one (its commitment under another kernel, its kernel with another
+  commitment, or the same burn at another height) means a reorg, L1 hosts on different forks
+  or a faulty host. The scan goes on past it. A pending row with the same commitment is moved
+  to the burn just seen only once the block at its recorded height has been read and no
+  longer holds its kernel; otherwise the row is kept and the conflict is logged once as a
+  warning for an operator.
+  L2 side: asks the indexer, through go-tari-grpc-lib's
+  `ootle/indexer` client, whether each burn's claim tombstone (`tombstone_<commitment>`, which
+  only a claim creates) exists. A burn is marked claimed only when the indexer serves the
+  tombstone verified (or `-accept-unverified-claims` is set), and "stuck" only when it is older
+  than its network's `base_layer_confirmations` plus a configurable margin AND the indexer's
+  own 404 says no tombstone exists AND the L1 block at its height, read again, still holds its
+  kernel (a burn a reorg dropped stays pending, logged); an error, a timeout or an unreadable
+  answer, from the indexer or an L1 host, changes nothing. Stuck burns are rechecked, and
+  become claimed once the claim appears on those same
+  terms. Behind an indexer that does not verify proofs, without `-accept-unverified-claims`,
+  no burn is marked claimed and a stuck burn stays stuck once claimed (logged); burns are
+  still marked stuck, since the indexer settles "no tombstone" on its committee's agreement
+  either way.
 - `internal/registry` — mirrors the community template-metadata server's catalogue (see
   `tari-cli`'s `--metadata-server-url` config and `tari metadata publish`) into Postgres —
   name, tags, category, metadata hash, publish history. Confirm the metadata server's own API
@@ -88,11 +174,17 @@ client call against the indexer REST API or validator JSON-RPC:
   service from the indexer.
 - `internal/server` — `net/http` + `html/template`, HTMX (CDN script, no build step), same
   convention as `go-tari-explorer/internal/server`. **Progressive disclosure**: default views
-  (recent blocks/txs, live validator/shard status, recent template publishes) stay calm and
-  liveness-focused; comprehensive/noisy data (all-time totals, unconfirmed/failed probes,
-  stuck-claim history) goes in separate dedicated views or extra columns, never filtered away
-  entirely — it's still fully collected, just not in the default view.
+  (the latest checkpoint of each shard group, live validator/shard status, recent template
+  publishes) stay calm and liveness-focused; comprehensive/noisy data (every recorded
+  checkpoint, all-time totals, unconfirmed/failed probes, stuck-claim history) goes in
+  separate dedicated views or extra columns, never filtered away entirely — it's still fully
+  collected, just not in the default view. Epoch checkpoints are served at `/checkpoints` and
+  `/api/checkpoints`; `/api/tip-info`'s `latest_checkpoints` gives each shard group's latest
+  with how many epochs it is behind the newest. `/blocks` redirects to `/checkpoints`, and
+  `/blocks/partial` and `/api/blocks` answer 410 Gone.
 - `cmd/explorer` — CLI entrypoint for the indexer-polling subsystem (`-mode=backfill|follow`).
+  Checks the indexer's network (`internal/netcheck`) before it writes: once for a backfill,
+  until it passes and then every 10 passes when following.
 - `cmd/vnhealth` — CLI entrypoint for validator health polling.
 - `cmd/burnclaim` — CLI entrypoint for burn-claim tracking.
 - `cmd/registry` — CLI entrypoint for template registry mirroring.
@@ -105,12 +197,12 @@ client call against the indexer REST API or validator JSON-RPC:
 2. `internal/db` — Postgres + migration runner, minimal-viable schema for exactly what v1
    needs (blocks/transactions summary table, validator/committee table, burn/claim table,
    template registry table). Don't front-load speculative columns.
-3. `internal/indexerclient` + `internal/explorer` — the indexer-polling subsystem, since
-   everything else in this repo either depends on it or is independent of it. Get this real
-   and working against a live testnet indexer before building the others.
-4. `internal/vnclient` + `internal/vnhealth` — validator health, independent subsystem.
-5. `internal/burnclaim` — depends on both L1 GRPC (`go-tari-grpc-lib`) and the indexer client
-   from step 3.
+3. `internal/explorer` — the indexer-polling subsystem, on go-tari-grpc-lib's `ootle/indexer`
+   client, since everything else in this repo either depends on it or is independent of it.
+   Get this real and working against a live testnet indexer before building the others.
+4. `internal/vnhealth` — validator health, independent subsystem.
+5. `internal/burnclaim` — depends on both L1 GRPC and the indexer client, both from
+   `go-tari-grpc-lib`.
 6. `internal/registry` — independent subsystem, template metadata server client.
 7. `internal/server` — ties all four data sources together into one HTMX UI with progressive
    disclosure.
@@ -121,7 +213,9 @@ to `internal/vnhealth` just because they'll eventually share a DB connection poo
 ## Commands
 
 - **Build:** `go build ./...`
-- **Test:** `go test ./... -count=1`
+- **Test:** `go test ./... -count=1`. The Postgres tests skip unless `TEST_POSTGRES_DSN` is
+  set; it must name a database used for nothing else, whose name contains `test`, since they
+  drop every table in it. Run them with `-p 1`: the packages share that database.
 - **Vet:** `go vet ./...`
 - **Format:** `gofmt -l .` (should return nothing; `gofmt -w .` to fix)
 - **Tidy:** `go mod tidy`
@@ -148,6 +242,11 @@ four; catch failures locally first.
   fallback. This is a hard standing rule for this ecosystem, not a style preference.
 - Schema in `internal/db/migrations` is intentionally minimal-viable (v1) — extend it
   incrementally as real features need new columns/tables, don't front-load speculative schema.
+  `epoch_checkpoints` (0005) keeps what the indexer's JSON serves for each shard group's
+  checkpoint, plus the explorer's SHA-256 of the served CBOR; the CBOR itself is not decoded,
+  and a recorded checkpoint is never overwritten. `ootle_blocks` (0001) is no longer read or
+  written; dropping it, and the synthetic rows an older explorer wrote there, is an operator's
+  decision for a later migration.
 
 ## Don't
 

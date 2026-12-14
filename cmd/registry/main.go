@@ -55,7 +55,7 @@ func main() {
 
 	var store registry.Store
 	if *dryRun {
-		log.Printf("registry: -dry-run set - fetching from %s but not connecting to Postgres", cfg.Network.MetadataServerURL)
+		log.Printf("registry: -dry-run set - fetching from the metadata server but not connecting to Postgres") // the URL can carry credentials
 		store = dryRunStore{}
 	} else {
 		database, err := db.Connect(ctx, cfg.PostgresDSN)
@@ -74,14 +74,14 @@ func main() {
 
 	switch *mode {
 	case "sync":
-		log.Printf("registry: syncing network %q's featured templates from %s", cfg.ActiveNetwork, cfg.Network.MetadataServerURL)
+		log.Printf("registry: syncing network %q's featured templates from its metadata server", cfg.ActiveNetwork)
 		n, err := r.Sync(ctx)
 		if err != nil {
 			log.Fatalf("registry: sync: %v", err)
 		}
 		log.Printf("registry: sync complete: %d featured template(s) upserted", n)
 	case "follow":
-		log.Printf("registry: following network %q's featured templates from %s, poll interval %s", cfg.ActiveNetwork, cfg.Network.MetadataServerURL, *pollInterval)
+		log.Printf("registry: following network %q's featured templates from its metadata server, poll interval %s", cfg.ActiveNetwork, *pollInterval)
 		if err := r.Follow(ctx, *pollInterval); err != nil && ctx.Err() == nil {
 			log.Fatalf("registry: follow: %v", err)
 		}
