@@ -147,7 +147,11 @@ answer is worse than none. These follow go-tari-grpc-lib's own rules for its Oot
   tombstone verified (or `-accept-unverified-claims` is set), and "stuck" only when it is older
   than its network's `base_layer_confirmations` plus a configurable margin AND the indexer's
   own 404 says no tombstone exists; an error, a timeout or an unreadable answer changes
-  nothing. Stuck burns are rechecked, and become claimed once the claim appears.
+  nothing. Stuck burns are rechecked, and become claimed once the claim appears on those same
+  terms. Behind an indexer that does not verify proofs, without `-accept-unverified-claims`,
+  no burn is marked claimed and a stuck burn stays stuck once claimed (logged); burns are
+  still marked stuck, since the indexer settles "no tombstone" on its committee's agreement
+  either way.
 - `internal/registry` — mirrors the community template-metadata server's catalogue (see
   `tari-cli`'s `--metadata-server-url` config and `tari metadata publish`) into Postgres —
   name, tags, category, metadata hash, publish history. Confirm the metadata server's own API

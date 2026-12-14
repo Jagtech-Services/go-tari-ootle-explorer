@@ -267,8 +267,11 @@ func banner(cfg *config.Config, s settings) string {
 }
 
 // proofWarning returns the warning to log when the indexer does not verify substate
-// proofs, or "" when it does. Such an indexer serves every claim tombstone unverified,
-// so without -accept-unverified-claims no burn is ever marked claimed (or stuck).
+// proofs, or "" when it does. Such an indexer serves every claim tombstone it finds
+// unverified, so without -accept-unverified-claims no burn is marked claimed, and a
+// burn already marked stuck stays stuck once it is claimed. Burns are still marked
+// stuck: the indexer reports a claim tombstone absent only when more than f members of
+// the committee agree, whether or not it verifies proofs.
 func proofWarning(info *indexer.GetIndexerInfoResponse, acceptUnverified bool) string {
 	if info == nil || info.VerifySubstateProofs {
 		return ""
@@ -278,8 +281,10 @@ func proofWarning(info *indexer.GetIndexerInfoResponse, acceptUnverified bool) s
 			"claims are recorded on its word alone (-accept-unverified-claims)"
 	}
 	return "burnclaim: warning: the indexer does not verify substate proofs (verify_substate_proofs is off), " +
-		"so it serves every claim tombstone unverified and no burn will be marked claimed or stuck; " +
-		"point burnclaim at an indexer that verifies proofs, or run with -accept-unverified-claims"
+		"so it serves every claim tombstone it finds unverified: no burn will be marked claimed, and a burn " +
+		"already marked stuck stays stuck once it is claimed. Burns whose claim tombstone the indexer reports " +
+		"absent are still marked stuck once overdue, since it reports that only when more than f committee " +
+		"members agree. Point burnclaim at an indexer that verifies proofs, or run with -accept-unverified-claims"
 }
 
 // dryRunStore is a burnclaim.Store that logs what it would have upserted instead of

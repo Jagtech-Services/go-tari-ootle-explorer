@@ -26,7 +26,8 @@
 //     claim-burn.mdx is explicit that a burn genuinely cannot be claimed until
 //     validators have scanned its block, lagged by that same real constant, and not
 //     when the check could not tell. 'stuck' is an alert, not a final state: stuck
-//     burns are rechecked and marked claimed once their claim appears.
+//     burns are rechecked and marked claimed once their claim appears, on the same
+//     terms as a pending burn (see Tracker.AcceptUnverifiedClaims).
 //
 // # What is and isn't extractable from a plain L1 block scan
 //
@@ -151,8 +152,12 @@ type Tracker struct {
 	// AcceptUnverifiedClaims marks a burn claimed when the indexer serves its claim
 	// tombstone without having verified it against the committee, as an indexer that
 	// does not verify substate proofs always does. Unset, such a burn stays as it is
-	// (CheckClaims counts it Unverified) and is never marked stuck either: an
-	// unverified answer may come from a single, possibly faulty validator.
+	// (CheckClaims counts it Unverified), because an unverified answer may come from a
+	// single, possibly faulty validator: a pending burn stays pending and is not marked
+	// stuck, and a stuck burn stays stuck (CheckClaims logs it). A burn whose tombstone
+	// the indexer reports absent is marked stuck all the same once it is overdue: the
+	// indexer settles that answer on the committee's agreement, verifying or not (see
+	// CheckClaims).
 	AcceptUnverifiedClaims bool
 
 	// Gate, when set, is asked before every Follow tick checks claims. A tick it

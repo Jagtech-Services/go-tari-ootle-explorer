@@ -109,8 +109,16 @@ func TestProofWarning(t *testing.T) {
 	if got := proofWarning(nil, false); got != "" {
 		t.Errorf("proofWarning(nil) = %q, want none", got)
 	}
-	if got := proofWarning(notVerifying, false); !strings.Contains(got, "-accept-unverified-claims") || !strings.Contains(got, "no burn will be marked claimed") {
-		t.Errorf("proofWarning(not verifying) = %q, want the consequence and the flag named", got)
+	got := proofWarning(notVerifying, false)
+	for _, want := range []string{"-accept-unverified-claims", "no burn will be marked claimed", "stays stuck once it is claimed", "still marked stuck"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("proofWarning(not verifying) = %q, want %q", got, want)
+		}
+	}
+	// Burns are still marked stuck behind such an indexer: its "absent" answer needs
+	// the committee's agreement, verifying or not.
+	if strings.Contains(got, "claimed or stuck") || strings.Contains(got, "not be marked stuck") {
+		t.Errorf("proofWarning(not verifying) = %q says burns are not marked stuck", got)
 	}
 	if got := proofWarning(notVerifying, true); !strings.Contains(got, "on its word alone") {
 		t.Errorf("proofWarning(not verifying, accepting) = %q", got)

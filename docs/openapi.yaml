@@ -506,7 +506,10 @@ components:
             -accept-unverified-claims. stuck - older than the network's
             base_layer_confirmations plus the configured margin, and the
             indexer last answered that no claim tombstone exists; stuck burns
-            are rechecked and become claimed once the claim appears. The
+            are rechecked and become claimed once the claim appears, on the
+            same terms as claimed (so, behind an indexer that does not verify
+            proofs and without -accept-unverified-claims, a stuck burn stays
+            stuck once claimed). The
             explorer verifies none of this itself: it reports the indexer's
             answers.
 

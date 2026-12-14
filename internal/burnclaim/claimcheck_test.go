@@ -1,10 +1,13 @@
 package burnclaim
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"net/http"
+	"os"
 	"reflect"
 	"strings"
 	"testing"
@@ -298,6 +301,59 @@ func TestCheckClaims_UnverifiedTombstoneStaysPending(t *testing.T) {
 	checkSums(t, pass)
 	if pass.Claimed != 1 || pass.Unverified != 0 || !store.claimed[commitment("aa")] {
 		t.Errorf("pass = %+v, claimed = %v; with AcceptUnverifiedClaims the claim is recorded", pass, store.claimed)
+	}
+}
+
+// captureLog sends the standard logger's output to a buffer for the rest of the test.
+func captureLog(t *testing.T) *bytes.Buffer {
+	t.Helper()
+	var buf bytes.Buffer
+	log.SetOutput(&buf)
+	t.Cleanup(func() { log.SetOutput(os.Stderr) })
+	return &buf
+}
+
+// TestCheckClaims_UnverifiedClaimLeavesAStuckBurnStuck: when the indexer serves a
+// stuck burn's claim tombstone unverified (as one that does not verify proofs always
+// does) and unverified claims are not accepted, the burn stays stuck on every recheck,
+// counts Unverified, and is logged for an operator, since it may well be claimed. A
+// pending burn answered the same way is counted but not logged.
+func TestCheckClaims_UnverifiedClaimLeavesAStuckBurnStuck(t *testing.T) {
+	store := newFakeStore()
+	store.pending = []db.BurnClaim{
+		pendingBurn("tx-pending", commitment("aa"), 99990),
+		pendingBurn("tx-stuck", commitment("bb"), 1),
+	}
+	store.stuck["tx-stuck"] = true
+	idx := &fakeIndexer{answers: map[indexer.SubstateID]answer{
+		tombstoneOf(commitment("aa")): unverifiedUp,
+		tombstoneOf(commitment("bb")): unverifiedUp,
+	}}
+	tr := New(nil, idx, store, 100, 1000)
+	logs := captureLog(t)
+
+	for recheck := 1; recheck <= 3; recheck++ {
+		pass, err := tr.CheckClaims(context.Background(), true)
+		if err != nil {
+			t.Fatalf("recheck %d: CheckClaims: %v", recheck, err)
+		}
+		checkSums(t, pass)
+		if pass.Rows != 2 || pass.Unverified != 2 || pass.Claimed != 0 || len(pass.NotClaimed) != 0 {
+			t.Errorf("recheck %d: pass = %+v, want both burns counted unverified", recheck, pass)
+		}
+	}
+	if !store.stuck["tx-stuck"] || store.claimed[commitment("bb")] {
+		t.Errorf("stuck = %v, claimed = %v; want the stuck burn left stuck", store.stuck, store.claimed)
+	}
+	if store.stuck["tx-pending"] || store.claimed[commitment("aa")] {
+		t.Errorf("stuck = %v, claimed = %v; want the pending burn left pending", store.stuck, store.claimed)
+	}
+	got := logs.String()
+	if n := strings.Count(got, "stuck burn tx-stuck: the indexer serves its claim tombstone unverified"); n != 3 {
+		t.Errorf("the stuck burn's unverified claim was logged %d time(s) in %q, want once per recheck", n, got)
+	}
+	if strings.Contains(got, "tx-pending") {
+		t.Errorf("logs %q name the pending burn, want only the stuck one", got)
 	}
 }
 

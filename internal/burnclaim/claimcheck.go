@@ -73,8 +73,12 @@ func (p ClaimPass) String() string {
 //   - Up and verified: the burn is claimed. Up but not verified (the indexer does not
 //     verify proofs, or no committee member could supply one yet): claimed only with
 //     AcceptUnverifiedClaims; otherwise the burn stays as it is and counts Unverified.
+//     A stuck burn stays stuck then, and is logged, since its claim may well exist.
 //   - A 404 the indexer's substate handler answered (indexer.IsNotFound): no claim
-//     yet. The burn goes into NotClaimed.
+//     yet. The burn goes into NotClaimed. A v0.57 indexer settles that answer only
+//     when more than f members of the committee agree, whether or not it verifies
+//     proofs (CommitteeReadTally, crates/indexer_lib/src/committee_read.rs), and may
+//     serve it from its cache for up to a minute after.
 //   - A 404 without the indexer's error body (indexer.IsRouteNotFound): the server has
 //     no substate route. The indexer URL is wrong, or something in front of the
 //     indexer does not pass the route on. The pass stops with an error, because the
@@ -169,6 +173,11 @@ func (t *Tracker) CheckClaims(ctx context.Context, includeStuck bool) (ClaimPass
 		if !resp.Verified {
 			if !t.AcceptUnverifiedClaims {
 				pass.Unverified++
+				if b.Status == "stuck" {
+					log.Printf("burnclaim: check claims: stuck burn %s: the indexer serves its claim tombstone unverified, "+
+						"so the burn stays stuck though it may be claimed; check the claim by hand, or run burnclaim "+
+						"with -accept-unverified-claims", b.L1BurnTxHash)
+				}
 				continue
 			}
 			log.Printf("burnclaim: check claims: burn %s: recording a claim the indexer served unverified (-accept-unverified-claims)", b.L1BurnTxHash)
