@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
 
 	"github.com/Jagtech-Services/go-tari-grpc-lib/v3/tari_generated"
 	"github.com/Jagtech-Services/go-tari-ootle-explorer/internal/db"
@@ -12,10 +13,12 @@ import (
 // scanRange walks L1 blocks [fromHeight, toHeight] (inclusive) in ScanBatchSize-sized
 // GetBlockByHeight calls, inserting every burn kernel found as a new 'pending'
 // burn_claims row. Returns the number of burns found (including ones already
-// recorded from an earlier overlapping scan - InsertPendingBurnClaim's ON CONFLICT DO
-// NOTHING makes re-insertion a safe no-op, but this count still reflects every burn
-// KERNEL seen in this call's range, not just newly-inserted ones - see this
-// package's doc comment on why re-scanning overlapping ranges is expected).
+// recorded from an earlier overlapping scan - InsertPendingBurnClaim makes
+// re-insertion a safe no-op, but this count still reflects every burn KERNEL seen in
+// this call's range, not just newly-inserted ones - see this package's doc comment
+// on why re-scanning overlapping ranges is expected). A burn kernel whose commitment
+// is recorded under another kernel (db.ErrBurnConflict) is logged and passed over:
+// only one of them can be claimed, and stopping there would stop the scan for good.
 func (t *Tracker) scanRange(ctx context.Context, fromHeight, toHeight uint64) (int, error) {
 	if fromHeight > toHeight {
 		return 0, nil
@@ -46,7 +49,10 @@ func (t *Tracker) scanRange(ctx context.Context, fromHeight, toHeight uint64) (i
 				return found, fmt.Errorf("burnclaim: scan range: %w", err)
 			}
 			for _, b := range burns {
-				if err := t.Store.InsertPendingBurnClaim(ctx, b); err != nil {
+				err := t.Store.InsertPendingBurnClaim(ctx, b)
+				if errors.Is(err, db.ErrBurnConflict) {
+					log.Printf("burnclaim: scan range: L1 block %d: %v; the burn recorded first is kept, and only one of them can be claimed", b.BurnHeight, err)
+				} else if err != nil {
 					return found, fmt.Errorf("burnclaim: scan range: insert pending burn %s: %w", b.L1BurnTxHash, err)
 				}
 				found++

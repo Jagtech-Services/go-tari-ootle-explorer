@@ -540,6 +540,27 @@ func TestBurnClaimRowMethods_AgainstRealPostgres(t *testing.T) {
 	if err := database.InsertPendingBurnClaim(ctx, b1); err != nil {
 		t.Fatalf("InsertPendingBurnClaim(b1) [re-insert]: %v", err)
 	}
+	// A second kernel committing to b1's commitment, or b1's kernel with another
+	// commitment, is not recorded, and says so with ErrBurnConflict - never a
+	// constraint violation, which would stop the scanner at it on every pass.
+	for _, tc := range []struct {
+		name string
+		b    BurnClaim
+		want string
+	}{
+		{"commitment under another kernel", BurnClaim{L1BurnTxHash: "kernel-cc", Commitment: "commit-aa", BurnHeight: 3000},
+			"burn kernel kernel-cc commits to commit-aa, which is recorded under burn kernel kernel-aa"},
+		{"kernel with another commitment", BurnClaim{L1BurnTxHash: "kernel-aa", Commitment: "commit-cc", BurnHeight: 3000},
+			"burn kernel kernel-aa is recorded with commitment commit-aa, not commit-cc"},
+		// Both rows conflict: the one with this kernel is named.
+		{"kernel and commitment of two burns", BurnClaim{L1BurnTxHash: "kernel-aa", Commitment: "commit-bb", BurnHeight: 3000},
+			"burn kernel kernel-aa is recorded with commitment commit-aa, not commit-bb"},
+	} {
+		err := database.InsertPendingBurnClaim(ctx, tc.b)
+		if !errors.Is(err, ErrBurnConflict) || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%s: InsertPendingBurnClaim() error = %v, want ErrBurnConflict: %s", tc.name, err, tc.want)
+		}
+	}
 
 	pending, err := database.ListBurnClaimsByStatus(ctx, "pending")
 	if err != nil {

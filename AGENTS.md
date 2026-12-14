@@ -138,7 +138,10 @@ answer is worse than none. These follow go-tari-grpc-lib's own rules for its Oot
   checked at startup, before a host's first use and every 10 minutes; a host of another
   network stops burnclaim. An answer to `GetBlocks` that is not exactly the blocks asked for
   is that host's failure (a node behind the tip leaves out what it lacks, without an error):
-  the next host is asked, and the scan never moves past a height it has not seen. L2 side: asks the indexer, through go-tari-grpc-lib's
+  the next host is asked, and the scan never moves past a height it has not seen. A burn
+  kernel whose commitment is recorded under another kernel is logged and passed over: the
+  first is kept, and only one of them can be claimed (the claim tombstone is per
+  commitment). L2 side: asks the indexer, through go-tari-grpc-lib's
   `ootle/indexer` client, whether each burn's claim tombstone (`tombstone_<commitment>`, which
   only a claim creates) exists. A burn is marked claimed only when the indexer serves the
   tombstone verified (or `-accept-unverified-claims` is set), and "stuck" only when it is older

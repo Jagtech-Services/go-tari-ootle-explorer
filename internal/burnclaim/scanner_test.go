@@ -3,6 +3,7 @@ package burnclaim
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -145,6 +146,7 @@ type fakeStore struct {
 
 	listErr        map[string]error // ListBurnClaimsByStatus fails for these statuses
 	markClaimedErr error            // MarkBurnClaimed fails when set
+	insertErr      error            // InsertPendingBurnClaim fails when set
 	listCalls      []string         // the status of every ListBurnClaimsByStatus call
 }
 
@@ -153,9 +155,16 @@ func newFakeStore() *fakeStore {
 }
 
 func (s *fakeStore) InsertPendingBurnClaim(_ context.Context, b db.BurnClaim) error {
+	if err := s.insertErr; err != nil {
+		return err
+	}
 	for _, existing := range s.pending {
-		if existing.L1BurnTxHash == b.L1BurnTxHash {
-			return nil // ON CONFLICT DO NOTHING, same semantics as the real store
+		sameKernel, sameCommitment := existing.L1BurnTxHash == b.L1BurnTxHash, existing.Commitment == b.Commitment
+		if sameKernel && sameCommitment {
+			return nil // the same burn again, as the real store
+		}
+		if sameKernel || sameCommitment {
+			return fmt.Errorf("%w: %s", db.ErrBurnConflict, b.L1BurnTxHash) // as the real store
 		}
 	}
 	s.pending = append(s.pending, b)
@@ -331,6 +340,33 @@ func TestScanRange_BurnKernelWithoutHashIsAnError(t *testing.T) {
 	}
 	if len(store.pending) != 0 {
 		t.Errorf("pending = %v, want nothing recorded", store.pending)
+	}
+}
+
+// TestScanRange_CommitmentUnderAnotherKernelDoesNotStopTheScan: a second burn
+// kernel committing to a recorded commitment is passed over, and the scan goes on to
+// the burns after it, rather than failing at it on every pass.
+func TestScanRange_CommitmentUnderAnotherKernelDoesNotStopTheScan(t *testing.T) {
+	l1 := tipAt(30)
+	l1.blocks[5] = burnBlock(5, 0x05)
+	l1.blocks[12] = burnBlock(12, 0x0c)
+	l1.blocks[12].Body.Kernels[0].BurnCommitment = l1.blocks[5].Body.Kernels[0].BurnCommitment
+	l1.blocks[25] = burnBlock(25, 0x19)
+	store := newFakeStore()
+	tr := New(l1, nil, store, 100, 1000)
+
+	found, err := tr.scanRange(context.Background(), 1, 30)
+	if err != nil {
+		t.Fatalf("scanRange() error = %v", err)
+	}
+	if found != 3 || len(store.pending) != 2 || store.pending[0].BurnHeight != 5 || store.pending[1].BurnHeight != 25 {
+		t.Fatalf("found = %d, pending = %v, want 3 burns seen and those at 5 and 25 recorded", found, store.pending)
+	}
+
+	// Any other store error stops the scan.
+	store.insertErr = errors.New("connection reset")
+	if _, err := tr.scanRange(context.Background(), 1, 30); err == nil || !strings.Contains(err.Error(), "connection reset") {
+		t.Fatalf("scanRange() error = %v, want the store's error", err)
 	}
 }
 
