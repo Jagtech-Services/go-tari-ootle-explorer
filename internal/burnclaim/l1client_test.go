@@ -36,6 +36,10 @@ type fakeBaseNodeServer struct {
 	blocks map[uint64]*tari_generated.Block // keyed by height; GetBlocks leaves out the rest, as a node does
 	extra  []*tari_generated.Block          // GetBlocks sends these after the blocks asked for
 	fail   bool                             // GetTipInfo and GetBlocks fail; GetVersion still answers
+	// hangs names the methods that never answer, as a wedged node's: they wait until
+	// the call's context ends. GetBlocks sends the first block asked for before it
+	// stalls. Set before the server starts.
+	hangs map[string]bool
 
 	mu         sync.Mutex
 	network    *uint32 // GetVersion's network value; nil: testL1Network's byte
@@ -71,8 +75,21 @@ func (f *fakeBaseNodeServer) failVersion(err error) {
 	f.versionErr = err
 }
 
-func (f *fakeBaseNodeServer) GetVersion(_ context.Context, _ *tari_generated.Empty) (*tari_generated.BaseNodeGetVersionResponse, error) {
+// hang waits until ctx ends when method is one the fake never answers, and returns
+// ctx's error then; otherwise it returns nil at once.
+func (f *fakeBaseNodeServer) hang(ctx context.Context, method string) error {
+	if !f.hangs[method] {
+		return nil
+	}
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+func (f *fakeBaseNodeServer) GetVersion(ctx context.Context, _ *tari_generated.Empty) (*tari_generated.BaseNodeGetVersionResponse, error) {
 	f.count("GetVersion")
+	if err := f.hang(ctx, "GetVersion"); err != nil {
+		return nil, err
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.versionErr != nil {
@@ -85,8 +102,11 @@ func (f *fakeBaseNodeServer) GetVersion(_ context.Context, _ *tari_generated.Emp
 	return &tari_generated.BaseNodeGetVersionResponse{Version: "6.3.0", Network: network}, nil
 }
 
-func (f *fakeBaseNodeServer) GetTipInfo(_ context.Context, _ *tari_generated.Empty) (*tari_generated.TipInfoResponse, error) {
+func (f *fakeBaseNodeServer) GetTipInfo(ctx context.Context, _ *tari_generated.Empty) (*tari_generated.TipInfoResponse, error) {
 	f.count("GetTipInfo")
+	if err := f.hang(ctx, "GetTipInfo"); err != nil {
+		return nil, err
+	}
 	if f.fail {
 		return nil, context.DeadlineExceeded
 	}
@@ -100,6 +120,16 @@ func (f *fakeBaseNodeServer) GetBlocks(req *tari_generated.GetBlocksRequest, str
 	f.count("GetBlocks")
 	if f.fail {
 		return context.DeadlineExceeded
+	}
+	if f.hangs["GetBlocks"] {
+		if len(req.Heights) > 0 {
+			if blk, ok := f.blocks[req.Heights[0]]; ok {
+				if err := stream.Send(&tari_generated.HistoricalBlock{Block: blk}); err != nil {
+					return err
+				}
+			}
+		}
+		return f.hang(stream.Context(), "GetBlocks")
 	}
 	for _, h := range req.Heights {
 		if blk, ok := f.blocks[h]; ok {
@@ -599,5 +629,157 @@ func TestCheckNetwork_CountsConfirmedHosts(t *testing.T) {
 	all := startFakeServers(t, &fakeBaseNodeServer{}, &fakeBaseNodeServer{})
 	if confirmed, err := all.CheckNetwork(context.Background()); confirmed != 2 || err != nil {
 		t.Errorf("CheckNetwork over two right hosts = %d, %v; want 2, nil", confirmed, err)
+	}
+}
+
+// returnsWithin runs call and fails t unless it returns within limit. A call still
+// blocked then is ended by the test's cleanup, which stops the fake servers.
+func returnsWithin(t *testing.T, limit time.Duration, call func()) {
+	t.Helper()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		call()
+	}()
+	select {
+	case <-done:
+	case <-time.After(limit):
+		t.Fatalf("the call did not return within %s: a host that never answers held it", limit)
+	}
+}
+
+// TestGetTipInfo_HungHostFailsOverAtItsDeadline: a host that never answers, either
+// its network check or the call itself, is a failed host once CallTimeout has
+// passed, though the caller's context has no deadline, and the next host is asked.
+func TestGetTipInfo_HungHostFailsOverAtItsDeadline(t *testing.T) {
+	for _, method := range []string{"GetTipInfo", "GetVersion"} {
+		t.Run(method, func(t *testing.T) {
+			hung := &fakeBaseNodeServer{hangs: map[string]bool{method: true}}
+			working := &fakeBaseNodeServer{tip: &tari_generated.TipInfoResponse{
+				Metadata: &tari_generated.MetaData{BestBlockHeight: 777},
+			}}
+			client := startFakeServers(t, hung, working)
+			client.CallTimeout = 200 * time.Millisecond
+
+			var tip *tari_generated.TipInfoResponse
+			var err error
+			returnsWithin(t, 10*time.Second, func() { tip, err = client.GetTipInfo(context.Background()) })
+			if err != nil {
+				t.Fatalf("GetTipInfo: %v, want l1[1]'s tip", err)
+			}
+			if got := tip.GetMetadata().GetBestBlockHeight(); got != 777 {
+				t.Errorf("BestBlockHeight = %d, want l1[1]'s 777", got)
+			}
+			if n := hung.called(method); n != 1 {
+				t.Errorf("the hung host was asked %d time(s), want once", n)
+			}
+		})
+	}
+}
+
+// TestGetTipInfo_HungHostAloneFailsTheCall: with no other host to ask, the call
+// fails once the host's deadline has passed, and says which host and which deadline.
+func TestGetTipInfo_HungHostAloneFailsTheCall(t *testing.T) {
+	client := startFakeServers(t, &fakeBaseNodeServer{hangs: map[string]bool{"GetTipInfo": true}})
+	client.CallTimeout = 200 * time.Millisecond
+
+	var err error
+	returnsWithin(t, 10*time.Second, func() { _, err = client.GetTipInfo(context.Background()) })
+	if err == nil || !strings.Contains(err.Error(), "l1[0]: ") || !strings.Contains(err.Error(), "no answer within 200ms") {
+		t.Fatalf("GetTipInfo error = %v, want l1[0]'s missed deadline", err)
+	}
+	if status.Code(err) != codes.DeadlineExceeded {
+		t.Errorf("status code of %v = %s, want DeadlineExceeded", err, status.Code(err))
+	}
+}
+
+// TestGetBlockByHeight_StalledStreamFailsOverAtItsDeadline: a host that sends part
+// of a batch and then stalls is a failed host once BlocksTimeout has passed (not
+// CallTimeout, which bounds unary calls), and the next host's blocks are used.
+func TestGetBlockByHeight_StalledStreamFailsOverAtItsDeadline(t *testing.T) {
+	stalled := &fakeBaseNodeServer{blocks: blocksAt(10, 11, 12), hangs: map[string]bool{"GetBlocks": true}}
+	working := &fakeBaseNodeServer{blocks: blocksAt(10, 11, 12)}
+	client := startFakeServers(t, stalled, working)
+	client.CallTimeout = time.Hour
+	client.BlocksTimeout = 200 * time.Millisecond
+
+	var got []*tari_generated.Block
+	var err error
+	returnsWithin(t, 10*time.Second, func() { got, err = client.GetBlockByHeight(context.Background(), []uint64{10, 11, 12}) })
+	if err != nil || len(got) != 3 {
+		t.Fatalf("GetBlockByHeight() = %v, %v, want l1[1]'s three blocks", got, err)
+	}
+	if stalled.called("GetBlocks") != 1 || working.called("GetBlocks") != 1 {
+		t.Errorf("GetBlocks calls: l1[0] %d, l1[1] %d, want one each", stalled.called("GetBlocks"), working.called("GetBlocks"))
+	}
+}
+
+// TestCheckNetwork_HungHostIsAFailedCheck: at startup, a host whose GetVersion never
+// answers is reported unchecked once CallTimeout has passed, and the others are
+// still asked.
+func TestCheckNetwork_HungHostIsAFailedCheck(t *testing.T) {
+	hung := &fakeBaseNodeServer{hangs: map[string]bool{"GetVersion": true}}
+	client := startFakeServers(t, hung, &fakeBaseNodeServer{})
+	client.CallTimeout = 200 * time.Millisecond
+
+	var confirmed int
+	var err error
+	returnsWithin(t, 10*time.Second, func() { confirmed, err = client.CheckNetwork(context.Background()) })
+	if confirmed != 1 || err == nil || errors.Is(err, ErrWrongNetwork) {
+		t.Fatalf("CheckNetwork = %d, %v; want 1 confirmed and l1[0]'s missed deadline", confirmed, err)
+	}
+	if !strings.Contains(err.Error(), "l1[0]: network check:") || !strings.Contains(err.Error(), "no answer within 200ms") {
+		t.Errorf("CheckNetwork error %q, want l1[0]'s network check and its deadline named", err)
+	}
+}
+
+func TestGRPCClient_TimeoutsDefault(t *testing.T) {
+	client, err := NewGRPCClient([]string{"127.0.0.1:18142"}, testL1Network)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if client.callTimeout() != DefaultL1CallTimeout || client.blocksTimeout() != DefaultL1BlocksTimeout {
+		t.Errorf("unset timeouts = %s, %s; want the defaults", client.callTimeout(), client.blocksTimeout())
+	}
+	client.CallTimeout, client.BlocksTimeout = time.Second, 2*time.Second
+	if client.callTimeout() != time.Second || client.blocksTimeout() != 2*time.Second {
+		t.Errorf("set timeouts = %s, %s; want 1s, 2s", client.callTimeout(), client.blocksTimeout())
+	}
+}
+
+// pastDeadline is a context whose deadline has passed but whose timer has not yet
+// fired, as gRPC can see it when a host's DeadlineExceeded arrives first.
+type pastDeadline struct {
+	context.Context
+	deadline time.Time
+}
+
+func (c pastDeadline) Deadline() (time.Time, bool) { return c.deadline, true }
+
+func TestNoteTimeout(t *testing.T) {
+	failed := errors.New("rpc error")
+	past := time.Now().Add(-time.Millisecond)
+	cancelled, cancel := context.WithCancel(context.Background())
+	cancel()
+	for _, c := range []struct {
+		name            string
+		ctx, attemptCtx context.Context
+		err             error
+		noted           bool
+	}{
+		{"no error", context.Background(), pastDeadline{context.Background(), past}, nil, false},
+		{"deadline passed, timer not yet fired", context.Background(), pastDeadline{context.Background(), past}, failed, true},
+		{"deadline not reached", context.Background(), pastDeadline{context.Background(), time.Now().Add(time.Hour)}, failed, false},
+		{"no deadline", context.Background(), context.Background(), failed, false},
+		{"caller cancelled", cancelled, pastDeadline{context.Background(), past}, failed, false},
+		{"the caller's deadline", pastDeadline{context.Background(), past}, pastDeadline{context.Background(), past}, failed, false},
+	} {
+		got := noteTimeout(c.ctx, c.attemptCtx, 5*time.Second, c.err)
+		if !errors.Is(got, c.err) {
+			t.Errorf("%s: noteTimeout = %v, want it to wrap %v", c.name, got, c.err)
+		}
+		if noted := got != nil && strings.Contains(got.Error(), "no answer within 5s"); noted != c.noted {
+			t.Errorf("%s: noteTimeout = %v, noted %t, want %t", c.name, got, noted, c.noted)
+		}
 	}
 }

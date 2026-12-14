@@ -15,6 +15,7 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/keepalive"
 	"google.golang.org/grpc/status"
 )
 
@@ -28,6 +29,29 @@ var ErrWrongNetwork = errors.New("burnclaim: L1 base node on another network")
 // is asked again before its next use, so a base node of another network that takes
 // over a configured address is found out.
 const NetworkRecheckAfter = 10 * time.Minute
+
+// DefaultL1CallTimeout is how long one L1 host gets, by default, to answer a unary
+// call (GetTipInfo, and GetVersion for its network check) before the call counts as
+// that host's failure and the next host is asked. A base node answers both without
+// reading blocks, so this is far more than a working node needs; it only has to end
+// the wait on a host that took the connection and never answers (a node wedged on its
+// database lock, a proxy holding the stream open), which grpc-go would otherwise wait
+// on for good: it sets no deadline of its own.
+const DefaultL1CallTimeout = 30 * time.Second
+
+// DefaultL1BlocksTimeout is how long one L1 host gets, by default, to send one
+// GetBlocks batch of at most ScanBatchSize blocks, its network check included, before
+// the batch counts as that host's failure. Longer than DefaultL1CallTimeout: the node
+// reads every block of the batch from its database, and a block can be large.
+const DefaultL1BlocksTimeout = 2 * time.Minute
+
+// l1Keepalive has gRPC ping a host while a call to it is in flight but silent for 30
+// seconds, and drop the connection when the ping has no answer 10 seconds later, so a
+// dead TCP peer fails a GetBlocks batch well before DefaultL1BlocksTimeout. A live
+// host's HTTP/2 layer answers a ping even while the node is busy. Pings are sent only
+// during a call (no PermitWithoutStream); should a server object to them (grpc-go's
+// servers allow one every 5 minutes by default), gRPC doubles the interval.
+var l1Keepalive = keepalive.ClientParameters{Time: 30 * time.Second, Timeout: 10 * time.Second}
 
 // GRPCClient talks to one or more L1 (Minotari base-node) GRPC endpoints
 // (config.NetworkConfig.L1BaseNodeGRPCHosts), with the SAME multi-host,
@@ -72,7 +96,21 @@ const NetworkRecheckAfter = 10 * time.Minute
 // every later one, with ErrWrongNetwork. Each check holds for NetworkRecheckAfter.
 // GetVersion is in a base node's default grpc_server_allow_methods and in its
 // second-layer method set.
+//
+// # Deadlines
+//
+// Each attempt at a host, its network check included, has its own deadline:
+// CallTimeout for GetTipInfo, BlocksTimeout for one GetBlocks batch, and CallTimeout
+// for each host CheckNetwork asks. A host that does not answer in time is a failed
+// host, like any other, and the next host is asked; the caller's own context still
+// bounds the whole call. Connections are dialled with keepalive pings (l1Keepalive).
 type GRPCClient struct {
+	// CallTimeout bounds each host's attempt at a unary call; zero means
+	// DefaultL1CallTimeout. BlocksTimeout bounds each host's attempt at one GetBlocks
+	// batch; zero means DefaultL1BlocksTimeout. Set them before the first call.
+	CallTimeout   time.Duration
+	BlocksTimeout time.Duration
+
 	mu        sync.Mutex
 	hosts     []string
 	conns     []*grpc.ClientConn // lazily dialed, index-aligned with hosts
@@ -130,13 +168,18 @@ func NewGRPCClient(hosts []string, network ootle.Network, opts ...grpc.DialOptio
 func (c *GRPCClient) CheckNetwork(ctx context.Context) (int, error) {
 	confirmed := 0
 	var errs []error
+	timeout := c.callTimeout()
 	for idx := range c.hosts {
 		conn, err := c.connAt(idx)
 		if err != nil {
 			errs = append(errs, fmt.Errorf("%s: dial: %w", hostLabel(idx), err))
 			continue
 		}
-		if err := c.checkHost(ctx, idx, tari_generated.NewBaseNodeClient(conn)); err != nil {
+		attemptCtx, cancel := context.WithTimeout(ctx, timeout)
+		err = c.checkHost(attemptCtx, idx, tari_generated.NewBaseNodeClient(conn))
+		err = noteTimeout(ctx, attemptCtx, timeout, err)
+		cancel()
+		if err != nil {
 			if errors.Is(err, ErrWrongNetwork) {
 				return confirmed, err
 			}
@@ -146,6 +189,40 @@ func (c *GRPCClient) CheckNetwork(ctx context.Context) (int, error) {
 		confirmed++
 	}
 	return confirmed, errors.Join(errs...)
+}
+
+// callTimeout is CallTimeout, or DefaultL1CallTimeout when it is not set.
+func (c *GRPCClient) callTimeout() time.Duration {
+	if c.CallTimeout > 0 {
+		return c.CallTimeout
+	}
+	return DefaultL1CallTimeout
+}
+
+// blocksTimeout is BlocksTimeout, or DefaultL1BlocksTimeout when it is not set.
+func (c *GRPCClient) blocksTimeout() time.Duration {
+	if c.BlocksTimeout > 0 {
+		return c.BlocksTimeout
+	}
+	return DefaultL1BlocksTimeout
+}
+
+// noteTimeout returns err, one host's failure of an attempt that had timeout, saying
+// so when the attempt ran out of that time while the caller's ctx had not ended. It
+// reads the clock rather than attemptCtx.Err(): gRPC can return the host's
+// DeadlineExceeded before the context's own timer has fired.
+func noteTimeout(ctx, attemptCtx context.Context, timeout time.Duration, err error) error {
+	if err == nil || ctx.Err() != nil {
+		return err
+	}
+	deadline, ok := attemptCtx.Deadline()
+	if !ok || time.Now().Before(deadline) {
+		return err // the attempt still had time, so its deadline did not end it
+	}
+	if callerDeadline, ok := ctx.Deadline(); ok && !callerDeadline.After(deadline) {
+		return err // the caller's deadline, which bounds the whole call
+	}
+	return fmt.Errorf("%w (no answer within %s)", err, timeout)
 }
 
 // checkHost returns nil when host idx has reported the client's network within
@@ -241,7 +318,10 @@ func (c *GRPCClient) connAt(i int) (*grpc.ClientConn, error) {
 	if c.conns[i] != nil {
 		return c.conns[i], nil
 	}
-	dialOpts := append([]grpc.DialOption{grpc.WithTransportCredentials(insecure.NewCredentials())}, c.opts...)
+	dialOpts := append([]grpc.DialOption{
+		grpc.WithTransportCredentials(insecure.NewCredentials()),
+		grpc.WithKeepaliveParams(l1Keepalive),
+	}, c.opts...)
 	conn, err := grpc.NewClient(c.hosts[i], dialOpts...)
 	if err != nil {
 		// gRPC's message for a target that does not parse quotes the whole target.
@@ -274,8 +354,10 @@ func (c *GRPCClient) startIndex() int {
 // withFailover (see this file's package doc comment for why it's reimplemented here
 // rather than imported). A host is used only once its network check passes (see
 // checkHost); a host of another network fails the call with ErrWrongNetwork rather
-// than failing over, so the configuration error is not hidden by a working host.
-func withFailover[T any](c *GRPCClient, ctx context.Context, fn func(ctx context.Context, client tari_generated.BaseNodeClient) (T, error)) (T, error) {
+// than failing over, so the configuration error is not hidden by a working host. Each
+// host's attempt, its network check included, must end within timeout: a host that
+// does not answer by then has failed, and the next one is asked.
+func withFailover[T any](c *GRPCClient, ctx context.Context, timeout time.Duration, fn func(ctx context.Context, client tari_generated.BaseNodeClient) (T, error)) (T, error) {
 	var zero T
 	start := c.startIndex()
 	var errs []error
@@ -288,7 +370,10 @@ func withFailover[T any](c *GRPCClient, ctx context.Context, fn func(ctx context
 			continue
 		}
 		client := tari_generated.NewBaseNodeClient(conn)
-		if err := c.checkHost(ctx, idx, client); err != nil {
+		attemptCtx, cancel := context.WithTimeout(ctx, timeout)
+		if err := c.checkHost(attemptCtx, idx, client); err != nil {
+			err = noteTimeout(ctx, attemptCtx, timeout, err)
+			cancel()
 			if errors.Is(err, ErrWrongNetwork) {
 				return zero, err
 			}
@@ -296,7 +381,9 @@ func withFailover[T any](c *GRPCClient, ctx context.Context, fn func(ctx context
 			c.nextIndex(idx)
 			continue
 		}
-		result, err := fn(ctx, client)
+		result, err := fn(attemptCtx, client)
+		err = noteTimeout(ctx, attemptCtx, timeout, err)
+		cancel()
 		if err != nil {
 			errs = append(errs, fmt.Errorf("%s: %w", hostLabel(idx), err))
 			c.nextIndex(idx)
@@ -327,7 +414,7 @@ func (e hostErrors) Unwrap() []error { return e }
 // GetTipInfo wraps the GetTipInfo GRPC call with failover across configured hosts -
 // used by stuck-detection to learn the current L1 chain tip height.
 func (c *GRPCClient) GetTipInfo(ctx context.Context) (*tari_generated.TipInfoResponse, error) {
-	return withFailover(c, ctx, func(ctx context.Context, client tari_generated.BaseNodeClient) (*tari_generated.TipInfoResponse, error) {
+	return withFailover(c, ctx, c.callTimeout(), func(ctx context.Context, client tari_generated.BaseNodeClient) (*tari_generated.TipInfoResponse, error) {
 		return client.GetTipInfo(ctx, &tari_generated.Empty{})
 	})
 }
@@ -356,7 +443,7 @@ func (c *GRPCClient) GetBlockByHeight(ctx context.Context, heights []uint64) ([]
 			return nil, fmt.Errorf("burnclaim: get blocks: heights are not strictly ascending (%d after %d)", heights[i], heights[i-1])
 		}
 	}
-	return withFailover(c, ctx, func(ctx context.Context, client tari_generated.BaseNodeClient) ([]*tari_generated.Block, error) {
+	return withFailover(c, ctx, c.blocksTimeout(), func(ctx context.Context, client tari_generated.BaseNodeClient) ([]*tari_generated.Block, error) {
 		// Ends the stream when the answer is refused before its end.
 		ctx, cancel := context.WithCancel(ctx)
 		defer cancel()

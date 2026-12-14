@@ -136,7 +136,10 @@ answer is worse than none. These follow go-tari-grpc-lib's own rules for its Oot
   `go-tari-grpc-lib`'s gRPC bindings. Every L1 host must report the Ootle network's byte
   in `GetVersion` (the L1 and Ootle network bytes are the same values) before it is used:
   checked at startup, before a host's first use and every 10 minutes; a host of another
-  network stops burnclaim. An answer to `GetBlocks` that is not exactly the blocks asked for
+  network stops burnclaim. Each attempt at a host has its own deadline (`-l1-call-timeout`,
+  default 30s, for `GetTipInfo` and the network check; `-l1-blocks-timeout`, default 2m, for
+  each `GetBlocks` batch), and a host that misses it has failed like any other.
+  An answer to `GetBlocks` that is not exactly the blocks asked for
   is that host's failure (a node behind the tip leaves out what it lacks, without an error):
   the next host is asked, and the scan never moves past a height it has not seen. A burn
   kernel whose commitment is recorded under another kernel is logged and passed over: the

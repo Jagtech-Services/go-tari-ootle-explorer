@@ -63,6 +63,8 @@ func main() {
 	toHeight := flag.Uint64("to-height", 0, `-mode=scan: last L1 height to scan (inclusive, required)`)
 	startHeight := flag.Uint64("start-height", 0, `-mode=follow: L1 height to start following from (0 = start near the current tip - see internal/burnclaim.Tracker.Follow's doc comment)`)
 	pollInterval := flag.Duration("poll-interval", 30*time.Second, "Follow mode: how often to re-scan/re-check/re-detect-stuck")
+	l1CallTimeout := flag.Duration("l1-call-timeout", burnclaim.DefaultL1CallTimeout, "How long one L1 host gets to answer GetTipInfo, or the GetVersion of its network check, before it counts as failed and the next host is asked")
+	l1BlocksTimeout := flag.Duration("l1-blocks-timeout", burnclaim.DefaultL1BlocksTimeout, fmt.Sprintf("How long one L1 host gets to send one GetBlocks batch of up to %d blocks before it counts as failed and the next host is asked", burnclaim.ScanBatchSize))
 	dryRun := flag.Bool("dry-run", false, "Scan/check/detect against the real L1+indexer but log what would be upserted, without connecting to or writing into Postgres")
 	flag.Parse()
 
@@ -93,6 +95,10 @@ func main() {
 	case "follow":
 	default:
 		log.Fatalf("burnclaim: unknown -mode %q (want \"scan\" or \"follow\")", *mode)
+	}
+
+	if err := checkL1Timeouts(*l1CallTimeout, *l1BlocksTimeout); err != nil {
+		log.Fatalf("burnclaim: %v", err)
 	}
 
 	// The lag is the Ootle network's: the network check below verifies that the
@@ -148,6 +154,8 @@ func main() {
 		log.Fatalf("burnclaim: %v", err)
 	}
 	defer func() { _ = l1.Close() }()
+	l1.CallTimeout = *l1CallTimeout
+	l1.BlocksTimeout = *l1BlocksTimeout
 	confirmed, err := l1.CheckNetwork(ctx)
 	if ctx.Err() != nil {
 		log.Printf("burnclaim: shutting down")
@@ -207,6 +215,18 @@ func l1CheckLine(confirmed, hosts int, network ootle.Network, err error) (string
 	default:
 		return fmt.Sprintf("burnclaim: %d L1 host(s) confirmed on network %s", confirmed, network), false
 	}
+}
+
+// checkL1Timeouts rejects an -l1-call-timeout or -l1-blocks-timeout that is not
+// positive, which the L1 client would otherwise read as "use the default".
+func checkL1Timeouts(call, blocks time.Duration) error {
+	if call <= 0 {
+		return fmt.Errorf("-l1-call-timeout must be positive, not %s", call)
+	}
+	if blocks <= 0 {
+		return fmt.Errorf("-l1-blocks-timeout must be positive, not %s", blocks)
+	}
+	return nil
 }
 
 // errNoKnownLag is resolveConfirmationLag's error for a network without a known lag.

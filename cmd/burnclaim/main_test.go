@@ -99,6 +99,26 @@ func TestResolveConfirmationLag(t *testing.T) {
 	}
 }
 
+func TestCheckL1Timeouts(t *testing.T) {
+	if err := checkL1Timeouts(burnclaim.DefaultL1CallTimeout, burnclaim.DefaultL1BlocksTimeout); err != nil {
+		t.Errorf("the defaults: %v", err)
+	}
+	for _, c := range []struct {
+		call, blocks time.Duration
+		flag         string
+	}{
+		{0, time.Minute, "-l1-call-timeout"},
+		{-time.Second, time.Minute, "-l1-call-timeout"},
+		{time.Second, 0, "-l1-blocks-timeout"},
+		{time.Second, -time.Minute, "-l1-blocks-timeout"},
+	} {
+		err := checkL1Timeouts(c.call, c.blocks)
+		if err == nil || !strings.Contains(err.Error(), c.flag) {
+			t.Errorf("checkL1Timeouts(%s, %s) = %v, want an error naming %s", c.call, c.blocks, err, c.flag)
+		}
+	}
+}
+
 func TestProofWarning(t *testing.T) {
 	verifying := &indexer.GetIndexerInfoResponse{VerifySubstateProofs: true}
 	notVerifying := &indexer.GetIndexerInfoResponse{VerifySubstateProofs: false}
