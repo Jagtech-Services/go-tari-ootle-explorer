@@ -2,9 +2,12 @@ package burnclaim
 
 import (
 	"context"
+	"errors"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/Jagtech-Services/go-tari-grpc-lib/v3/ootle/indexer"
 	"github.com/Jagtech-Services/go-tari-grpc-lib/v3/tari_generated"
 	"github.com/Jagtech-Services/go-tari-ootle-explorer/internal/db"
 )
@@ -20,7 +23,10 @@ func TestBurnsInBlock_FindsBurnKernel(t *testing.T) {
 		},
 	}
 
-	got := burnsInBlock(blk)
+	got, err := burnsInBlock(blk)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if len(got) != 1 {
 		t.Fatalf("len(got) = %d, want 1", len(got))
 	}
@@ -48,31 +54,37 @@ func TestBurnsInBlock_NoBurns(t *testing.T) {
 			},
 		},
 	}
-	if got := burnsInBlock(blk); len(got) != 0 {
-		t.Fatalf("len(got) = %d, want 0", len(got))
+	if got, err := burnsInBlock(blk); err != nil || len(got) != 0 {
+		t.Fatalf("burnsInBlock() = %v, %v, want no burns", got, err)
 	}
 }
 
-func TestBurnsInBlock_NilSafety(t *testing.T) {
-	if got := burnsInBlock(nil); got != nil {
-		t.Fatalf("burnsInBlock(nil) = %v, want nil", got)
+// TestBurnsInBlock_IncompleteBlockIsAnError: a block without a header or body, a
+// missing kernel, or a burn kernel without a hash (burn_claims' primary key) is an
+// error, never "no burns".
+func TestBurnsInBlock_IncompleteBlockIsAnError(t *testing.T) {
+	header := &tari_generated.BlockHeader{Height: 5}
+	for name, blk := range map[string]*tari_generated.Block{
+		"nil":       nil,
+		"no header": {Body: &tari_generated.AggregateBody{}},
+		"no body":   {Header: header},
+		"nil kernel": {Header: header, Body: &tari_generated.AggregateBody{
+			Kernels: []*tari_generated.TransactionKernel{{Hash: []byte{0x01}}, nil},
+		}},
+		"burn kernel without a hash": {Header: header, Body: &tari_generated.AggregateBody{
+			Kernels: []*tari_generated.TransactionKernel{{Hash: nil, BurnCommitment: []byte{0x01}}},
+		}},
+	} {
+		if got, err := burnsInBlock(blk); err == nil {
+			t.Errorf("%s: burnsInBlock() = %v, nil, want an error", name, got)
+		}
 	}
-	if got := burnsInBlock(&tari_generated.Block{}); got != nil {
-		t.Fatalf("burnsInBlock(empty) = %v, want nil", got)
-	}
-}
-
-func TestBurnsInBlock_SkipsEmptyKernelHash(t *testing.T) {
-	blk := &tari_generated.Block{
-		Header: &tari_generated.BlockHeader{Height: 5},
-		Body: &tari_generated.AggregateBody{
-			Kernels: []*tari_generated.TransactionKernel{
-				{Hash: nil, BurnCommitment: []byte{0x01}},
-			},
-		},
-	}
-	if got := burnsInBlock(blk); len(got) != 0 {
-		t.Fatalf("len(got) = %d, want 0 (empty kernel hash must never become a primary key)", len(got))
+	// An ordinary kernel needs no hash: it is not recorded.
+	blk := &tari_generated.Block{Header: header, Body: &tari_generated.AggregateBody{
+		Kernels: []*tari_generated.TransactionKernel{{Hash: nil}},
+	}}
+	if got, err := burnsInBlock(blk); err != nil || len(got) != 0 {
+		t.Errorf("burnsInBlock() = %v, %v, want no burns", got, err)
 	}
 }
 
@@ -82,7 +94,12 @@ func TestBurnsInBlock_SkipsEmptyKernelHash(t *testing.T) {
 type fakeL1Client struct {
 	tip    *tari_generated.TipInfoResponse
 	tipErr error // returned by GetTipInfo when set
+	// blocks holds the blocks with something in them; any other height answers with
+	// an empty block, as a real node's would.
 	blocks map[uint64]*tari_generated.Block
+	// lagsAt, when not zero, makes the fake a host whose chain ends at that height:
+	// it leaves out the blocks above it, without an error, as a base node does.
+	lagsAt uint64
 	calls  [][]uint64 // records every GetBlockByHeight call's height list, for pagination assertions
 }
 
@@ -105,9 +122,14 @@ func (f *fakeL1Client) GetBlockByHeight(_ context.Context, heights []uint64) ([]
 	f.calls = append(f.calls, heights)
 	var out []*tari_generated.Block
 	for _, h := range heights {
-		if blk, ok := f.blocks[h]; ok {
-			out = append(out, blk)
+		if f.lagsAt != 0 && h > f.lagsAt {
+			continue
 		}
+		blk, ok := f.blocks[h]
+		if !ok {
+			blk = &tari_generated.Block{Header: &tari_generated.BlockHeader{Height: h}, Body: &tari_generated.AggregateBody{}}
+		}
+		out = append(out, blk)
 	}
 	return out, nil
 }
@@ -234,6 +256,118 @@ func TestScanRange_Idempotent(t *testing.T) {
 	}
 	if len(store.pending) != 1 {
 		t.Fatalf("len(store.pending) = %d, want 1 (re-scanning the same burn must not duplicate it)", len(store.pending))
+	}
+}
+
+// TestScanRange_ShortBatchIsAnError: a host behind the tip answers without the
+// blocks it lacks. The scan stops with an error at that batch rather than reading the
+// missing heights as having no burns.
+func TestScanRange_ShortBatchIsAnError(t *testing.T) {
+	l1 := tipAt(250)
+	l1.lagsAt = 150
+	l1.blocks[180] = burnBlock(180, 0x18)
+	store := newFakeStore()
+	tr := New(l1, nil, store, 100, 1000)
+
+	_, err := tr.scanRange(context.Background(), 1, 250)
+	if !errors.Is(err, errBadBlockBatch) || !strings.Contains(err.Error(), "[101,200]") {
+		t.Fatalf("scanRange() error = %v, want a bad batch for [101,200]", err)
+	}
+	if len(l1.calls) != 2 {
+		t.Errorf("GetBlockByHeight called %d times, want the scan to stop at the short batch", len(l1.calls))
+	}
+}
+
+// TestScanRange_BlockAtAnotherHeightIsAnError: an answer whose blocks are not at the
+// heights asked for is an error, even when the count matches.
+func TestScanRange_BlockAtAnotherHeightIsAnError(t *testing.T) {
+	l1 := tipAt(10)
+	l1.blocks[5] = &tari_generated.Block{Header: &tari_generated.BlockHeader{Height: 6}, Body: &tari_generated.AggregateBody{}}
+	tr := New(l1, nil, newFakeStore(), 100, 1000)
+
+	if _, err := tr.scanRange(context.Background(), 1, 10); !errors.Is(err, errBadBlockBatch) {
+		t.Fatalf("scanRange() error = %v, want a bad batch", err)
+	}
+}
+
+// TestFollowTick_ShortBatchDoesNotMoveTheCursor: a tick whose scan gets a short
+// batch leaves lastScannedHeight where it was, so a later tick scans those heights
+// and finds the burn in them.
+func TestFollowTick_ShortBatchDoesNotMoveTheCursor(t *testing.T) {
+	l1 := tipAt(250)
+	l1.lagsAt = 200
+	l1.blocks[220] = burnBlock(220, 0x22)
+	store := newFakeStore()
+	tr := New(l1, &fakeIndexer{answers: map[indexer.SubstateID]answer{}}, store, 100, 1000)
+	tr.lastScannedHeight = 150
+
+	if err := tr.followTick(context.Background()); !errors.Is(err, errBadBlockBatch) {
+		t.Fatalf("followTick() error = %v, want a bad batch", err)
+	}
+	if tr.lastScannedHeight != 150 {
+		t.Fatalf("lastScannedHeight = %d after a failed scan, want 150", tr.lastScannedHeight)
+	}
+
+	l1.lagsAt = 0 // the host has caught up
+	if err := tr.followTick(context.Background()); err != nil {
+		t.Fatalf("followTick() error = %v", err)
+	}
+	if tr.lastScannedHeight != 250 || len(store.pending) != 1 || store.pending[0].BurnHeight != 220 {
+		t.Fatalf("lastScannedHeight = %d, pending = %v, want 250 and the burn at 220", tr.lastScannedHeight, store.pending)
+	}
+}
+
+// TestScanRange_BurnKernelWithoutHashIsAnError: a batch that matches its heights but
+// holds a burn kernel without a hash stops the scan, rather than losing that burn.
+func TestScanRange_BurnKernelWithoutHashIsAnError(t *testing.T) {
+	l1 := tipAt(10)
+	l1.blocks[4] = burnBlock(4, 0x04)
+	l1.blocks[4].Body.Kernels[0].Hash = nil
+	store := newFakeStore()
+	tr := New(l1, nil, store, 100, 1000)
+
+	if _, err := tr.scanRange(context.Background(), 1, 10); err == nil || !strings.Contains(err.Error(), "has no hash") {
+		t.Fatalf("scanRange() error = %v, want the kernel without a hash", err)
+	}
+	if len(store.pending) != 0 {
+		t.Errorf("pending = %v, want nothing recorded", store.pending)
+	}
+}
+
+// TestCheckBlockBatch covers each way a batch can fail to match its heights.
+func TestCheckBlockBatch(t *testing.T) {
+	at := func(h uint64) *tari_generated.Block {
+		return &tari_generated.Block{Header: &tari_generated.BlockHeader{Height: h}, Body: &tari_generated.AggregateBody{}}
+	}
+	heights := []uint64{7, 8, 9}
+	if err := checkBlockBatch(heights, []*tari_generated.Block{at(7), at(8), at(9)}); err != nil {
+		t.Fatalf("a matching batch: %v", err)
+	}
+	if err := checkBlockBatch(nil, nil); err != nil {
+		t.Fatalf("an empty batch for no heights: %v", err)
+	}
+	for name, blocks := range map[string][]*tari_generated.Block{
+		"short":        {at(7), at(8)},
+		"long":         {at(7), at(8), at(9), at(10)},
+		"out of order": {at(7), at(9), at(8)},
+		"other height": {at(7), at(8), at(10)},
+		"nil block":    {at(7), nil, at(9)},
+		"no header":    {at(7), {Body: &tari_generated.AggregateBody{}}, at(9)},
+		"no body":      {at(7), {Header: &tari_generated.BlockHeader{Height: 8}}, at(9)},
+	} {
+		if err := checkBlockBatch(heights, blocks); !errors.Is(err, errBadBlockBatch) {
+			t.Errorf("%s: checkBlockBatch() = %v, want errBadBlockBatch", name, err)
+		}
+	}
+}
+
+// burnBlock is the block at height h holding one burn kernel whose hash is tag.
+func burnBlock(h uint64, tag byte) *tari_generated.Block {
+	return &tari_generated.Block{
+		Header: &tari_generated.BlockHeader{Height: h},
+		Body: &tari_generated.AggregateBody{
+			Kernels: []*tari_generated.TransactionKernel{{Hash: []byte{tag}, BurnCommitment: []byte{tag, tag}}},
+		},
 	}
 }
 

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net/url"
+	"strings"
 	"sync"
 	"time"
 
@@ -306,19 +307,22 @@ func withFailover[T any](c *GRPCClient, ctx context.Context, fn func(ctx context
 		c.mu.Unlock()
 		return result, nil
 	}
-	return zero, fmt.Errorf("burnclaim: all %d L1 host(s) failed: %w", len(c.hosts), joinErrs(errs))
+	return zero, fmt.Errorf("burnclaim: all %d L1 host(s) failed: %w", len(c.hosts), hostErrors(errs))
 }
 
-func joinErrs(errs []error) error {
-	if len(errs) == 0 {
-		return nil
+// hostErrors is each host's failure of one call, on one line. errors.Is and
+// errors.As see each of them.
+type hostErrors []error
+
+func (e hostErrors) Error() string {
+	msgs := make([]string, len(e))
+	for i, err := range e {
+		msgs[i] = err.Error()
 	}
-	msg := errs[0].Error()
-	for _, e := range errs[1:] {
-		msg += "; " + e.Error()
-	}
-	return fmt.Errorf("%s", msg)
+	return strings.Join(msgs, "; ")
 }
+
+func (e hostErrors) Unwrap() []error { return e }
 
 // GetTipInfo wraps the GetTipInfo GRPC call with failover across configured hosts -
 // used by stuck-detection to learn the current L1 chain tip height.
@@ -328,11 +332,34 @@ func (c *GRPCClient) GetTipInfo(ctx context.Context) (*tari_generated.TipInfoRes
 	})
 }
 
-// GetBlockByHeight retrieves blocks for the given heights, draining the streaming
-// response into a slice, with failover across configured hosts - the burn-scanner's
-// sole block source.
+// GetBlocksMaxHeights is the most heights a base node serves in one GetBlocks call:
+// it drops the rest without an error (GET_BLOCKS_MAX_HEIGHTS,
+// applications/minotari_node/src/grpc/blocks.rs). GetBlockByHeight refuses more.
+const GetBlocksMaxHeights = 1000
+
+// GetBlockByHeight retrieves the blocks at heights, draining the streaming response
+// into a slice, with failover across configured hosts - the burn-scanner's sole block
+// source. heights must be strictly ascending, and at most GetBlocksMaxHeights; none
+// asks for nothing (a node answers an empty request with its tip block). An answer
+// that is not exactly those blocks, in order (checkBlockBatch), is that host's
+// failure, so the next host is tried: a host behind the tip answers with fewer
+// blocks and no error.
 func (c *GRPCClient) GetBlockByHeight(ctx context.Context, heights []uint64) ([]*tari_generated.Block, error) {
+	if len(heights) == 0 {
+		return []*tari_generated.Block{}, nil
+	}
+	if len(heights) > GetBlocksMaxHeights {
+		return nil, fmt.Errorf("burnclaim: get blocks: %d heights, more than the %d a base node serves in one call", len(heights), GetBlocksMaxHeights)
+	}
+	for i := 1; i < len(heights); i++ {
+		if heights[i] <= heights[i-1] {
+			return nil, fmt.Errorf("burnclaim: get blocks: heights are not strictly ascending (%d after %d)", heights[i], heights[i-1])
+		}
+	}
 	return withFailover(c, ctx, func(ctx context.Context, client tari_generated.BaseNodeClient) ([]*tari_generated.Block, error) {
+		// Ends the stream when the answer is refused before its end.
+		ctx, cancel := context.WithCancel(ctx)
+		defer cancel()
 		stream, err := client.GetBlocks(ctx, &tari_generated.GetBlocksRequest{Heights: heights}, grpc.MaxCallRecvMsgSize(32*1024*1024))
 		if err != nil {
 			return nil, err
@@ -340,13 +367,20 @@ func (c *GRPCClient) GetBlockByHeight(ctx context.Context, heights []uint64) ([]
 		resp := make([]*tari_generated.Block, 0, len(heights))
 		for {
 			blockResp, err := stream.Recv()
+			if err == io.EOF {
+				break
+			}
 			if err != nil {
-				if err == io.EOF {
-					return resp, nil
-				}
 				return nil, err
+			}
+			if len(resp) == len(heights) {
+				return nil, fmt.Errorf("%w: more blocks than the %d height(s) asked for", errBadBlockBatch, len(heights))
 			}
 			resp = append(resp, blockResp.GetBlock())
 		}
+		if err := checkBlockBatch(heights, resp); err != nil {
+			return nil, err
+		}
+		return resp, nil
 	})
 }

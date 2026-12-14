@@ -33,7 +33,8 @@ type fakeBaseNodeServer struct {
 	tari_generated.UnimplementedBaseNodeServer
 
 	tip    *tari_generated.TipInfoResponse
-	blocks map[uint64]*tari_generated.Block // keyed by height
+	blocks map[uint64]*tari_generated.Block // keyed by height; GetBlocks leaves out the rest, as a node does
+	extra  []*tari_generated.Block          // GetBlocks sends these after the blocks asked for
 	fail   bool                             // GetTipInfo and GetBlocks fail; GetVersion still answers
 
 	mu         sync.Mutex
@@ -107,7 +108,21 @@ func (f *fakeBaseNodeServer) GetBlocks(req *tari_generated.GetBlocksRequest, str
 			}
 		}
 	}
+	for _, blk := range f.extra {
+		if err := stream.Send(&tari_generated.HistoricalBlock{Block: blk}); err != nil {
+			return err
+		}
+	}
 	return nil
+}
+
+// blocksAt returns empty blocks at heights, keyed by height.
+func blocksAt(heights ...uint64) map[uint64]*tari_generated.Block {
+	out := map[uint64]*tari_generated.Block{}
+	for _, h := range heights {
+		out[h] = &tari_generated.Block{Header: &tari_generated.BlockHeader{Height: h}, Body: &tari_generated.AggregateBody{}}
+	}
+	return out
 }
 
 // startFakeServers boots each fake on its own bufconn listener and returns a real
@@ -166,34 +181,91 @@ func TestGetTipInfo(t *testing.T) {
 }
 
 func TestGetBlockByHeight_DrainsStream(t *testing.T) {
-	fake := &fakeBaseNodeServer{
-		blocks: map[uint64]*tari_generated.Block{
-			10: {Header: &tari_generated.BlockHeader{Height: 10}},
-			11: {Header: &tari_generated.BlockHeader{Height: 11}},
-			12: {Header: &tari_generated.BlockHeader{Height: 12}},
-		},
-	}
+	fake := &fakeBaseNodeServer{blocks: blocksAt(10, 11, 12)}
 	client := startFakeServers(t, fake)
 
 	got, err := client.GetBlockByHeight(context.Background(), []uint64{10, 11, 12})
 	if err != nil {
 		t.Fatalf("GetBlockByHeight: %v", err)
 	}
-	if len(got) != 3 {
-		t.Fatalf("expected 3 blocks, got %d", len(got))
+	if len(got) != 3 || got[0].Header.Height != 10 || got[2].Header.Height != 12 {
+		t.Fatalf("GetBlockByHeight() = %v, want the blocks at 10, 11 and 12", got)
 	}
 }
 
-func TestGetBlockByHeight_EmptyRange(t *testing.T) {
-	fake := &fakeBaseNodeServer{blocks: map[uint64]*tari_generated.Block{}}
+// TestGetBlockByHeight_MissingHeightIsAnError: a node leaves out a block it does
+// not have, without an error. That answer is the host's failure, not an empty one.
+func TestGetBlockByHeight_MissingHeightIsAnError(t *testing.T) {
+	fake := &fakeBaseNodeServer{blocks: blocksAt(998)}
 	client := startFakeServers(t, fake)
 
-	got, err := client.GetBlockByHeight(context.Background(), []uint64{999})
-	if err != nil {
-		t.Fatalf("GetBlockByHeight: %v", err)
+	got, err := client.GetBlockByHeight(context.Background(), []uint64{998, 999})
+	if !errors.Is(err, errBadBlockBatch) || !strings.Contains(err.Error(), "l1[0]") || got != nil {
+		t.Fatalf("GetBlockByHeight() = %v, %v, want l1[0]'s bad batch", got, err)
 	}
-	if len(got) != 0 {
-		t.Fatalf("expected 0 blocks for a height with no fake data, got %d", len(got))
+}
+
+// TestGetBlockByHeight_ShortAnswerFailsOver: a host behind the tip answers without
+// the newest block, and the next host, which has it, is asked.
+func TestGetBlockByHeight_ShortAnswerFailsOver(t *testing.T) {
+	lagging := &fakeBaseNodeServer{blocks: blocksAt(10, 11)}
+	current := &fakeBaseNodeServer{blocks: blocksAt(10, 11, 12)}
+	client := startFakeServers(t, lagging, current)
+
+	got, err := client.GetBlockByHeight(context.Background(), []uint64{10, 11, 12})
+	if err != nil || len(got) != 3 {
+		t.Fatalf("GetBlockByHeight() = %v, %v, want the three blocks from l1[1]", got, err)
+	}
+	if lagging.called("GetBlocks") != 1 || current.called("GetBlocks") != 1 {
+		t.Errorf("GetBlocks calls: l1[0] %d, l1[1] %d, want one each", lagging.called("GetBlocks"), current.called("GetBlocks"))
+	}
+}
+
+// TestGetBlockByHeight_MoreBlocksThanAskedIsAnError: an answer with a block past
+// the ones asked for is refused without reading the rest of it.
+func TestGetBlockByHeight_MoreBlocksThanAskedIsAnError(t *testing.T) {
+	fake := &fakeBaseNodeServer{blocks: blocksAt(5), extra: []*tari_generated.Block{blocksAt(6)[6], blocksAt(7)[7]}}
+	client := startFakeServers(t, fake)
+
+	if got, err := client.GetBlockByHeight(context.Background(), []uint64{5}); !errors.Is(err, errBadBlockBatch) || !strings.Contains(err.Error(), "more blocks") {
+		t.Fatalf("GetBlockByHeight() = %v, %v, want a bad batch for the extra block", got, err)
+	}
+}
+
+// TestGetBlockByHeight_RefusesHeightsANodeWouldNotServeAsAsked: more heights than a
+// node serves, heights out of order or repeated are refused before any host is
+// asked; no heights asks for nothing (a node would answer with its tip block).
+func TestGetBlockByHeight_RefusesHeightsANodeWouldNotServeAsAsked(t *testing.T) {
+	fake := &fakeBaseNodeServer{blocks: blocksAt(1, 2, 3)}
+	client := startFakeServers(t, fake)
+
+	tooMany := make([]uint64, GetBlocksMaxHeights+1)
+	for i := range tooMany {
+		tooMany[i] = uint64(i + 1)
+	}
+	for name, heights := range map[string][]uint64{
+		"too many":     tooMany,
+		"out of order": {1, 3, 2},
+		"repeated":     {1, 2, 2},
+	} {
+		if got, err := client.GetBlockByHeight(context.Background(), heights); err == nil {
+			t.Errorf("%s: GetBlockByHeight() = %v, nil, want an error", name, got)
+		}
+	}
+	got, err := client.GetBlockByHeight(context.Background(), nil)
+	if err != nil || got == nil || len(got) != 0 {
+		t.Errorf("GetBlockByHeight(nil) = %v, %v, want an empty list", got, err)
+	}
+	if n := fake.called("GetBlocks"); n != 0 {
+		t.Errorf("GetBlocks called %d time(s), want none", n)
+	}
+
+	// Exactly GetBlocksMaxHeights heights is allowed through to the node.
+	exact := tooMany[:GetBlocksMaxHeights]
+	if _, err := client.GetBlockByHeight(context.Background(), exact); errors.Is(err, errBadBlockBatch) && fake.called("GetBlocks") == 1 {
+		// The fake holds three of them, so the batch is short: the request was sent.
+	} else {
+		t.Errorf("GetBlockByHeight(%d heights) = %v, want it sent and the short answer refused", GetBlocksMaxHeights, err)
 	}
 }
 
@@ -237,6 +309,13 @@ func TestGetTipInfo_AllHostsFail(t *testing.T) {
 		if !strings.Contains(err.Error(), label) {
 			t.Errorf("error %q does not name %s", err, label)
 		}
+	}
+	if !strings.Contains(err.Error(), "; l1[1]: ") || strings.Contains(err.Error(), "\n") {
+		t.Errorf("error %q, want each host's failure on one line", err)
+	}
+	var grpcErr interface{ GRPCStatus() *status.Status }
+	if !errors.As(err, &grpcErr) || grpcErr.GRPCStatus().Code() != codes.DeadlineExceeded {
+		t.Errorf("error %q does not wrap the hosts' errors", err)
 	}
 	if strings.Contains(err.Error(), "passthrough:") {
 		t.Errorf("error %q names a configured target, want only labels", err)
@@ -283,7 +362,7 @@ func TestNewGRPCClient_RefusesBadArguments(t *testing.T) {
 // TestGRPCClient_ChecksTheNetworkOnceBeforeFirstUse: a host is asked for its
 // network before its first call, and the answer holds for later calls.
 func TestGRPCClient_ChecksTheNetworkOnceBeforeFirstUse(t *testing.T) {
-	fake := &fakeBaseNodeServer{}
+	fake := &fakeBaseNodeServer{blocks: blocksAt(1)}
 	client := startFakeServers(t, fake)
 
 	for i := 0; i < 3; i++ {

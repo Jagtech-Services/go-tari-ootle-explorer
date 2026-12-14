@@ -84,7 +84,8 @@ import (
 // ScanBatchSize is the number of block heights requested per GetBlockByHeight call -
 // matches go-tari-explorer/internal/nodeclient's own GetBlockByHeight batching
 // rationale (bound the response size/round-trip count without needing a huge
-// MaxCallRecvMsgSize for a single giant request).
+// MaxCallRecvMsgSize for a single giant request). It must not exceed
+// GetBlocksMaxHeights, the most a base node serves in one call.
 const ScanBatchSize = 100
 
 // IndexerTimeout bounds one indexer lookup. cmd/burnclaim gives it to the indexer

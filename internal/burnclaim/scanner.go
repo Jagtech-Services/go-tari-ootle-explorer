@@ -2,6 +2,7 @@ package burnclaim
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	"github.com/Jagtech-Services/go-tari-grpc-lib/v3/tari_generated"
@@ -32,12 +33,18 @@ func (t *Tracker) scanRange(ctx context.Context, fromHeight, toHeight uint64) (i
 		}
 
 		blocks, err := t.L1.GetBlockByHeight(ctx, heights)
+		if err == nil {
+			err = checkBlockBatch(heights, blocks)
+		}
 		if err != nil {
 			return found, fmt.Errorf("burnclaim: scan range: get blocks [%d,%d]: %w", start, end, err)
 		}
 
 		for _, blk := range blocks {
-			burns := burnsInBlock(blk)
+			burns, err := burnsInBlock(blk)
+			if err != nil {
+				return found, fmt.Errorf("burnclaim: scan range: %w", err)
+			}
 			for _, b := range burns {
 				if err := t.Store.InsertPendingBurnClaim(ctx, b); err != nil {
 					return found, fmt.Errorf("burnclaim: scan range: insert pending burn %s: %w", b.L1BurnTxHash, err)
@@ -47,6 +54,30 @@ func (t *Tracker) scanRange(ctx context.Context, fromHeight, toHeight uint64) (i
 		}
 	}
 	return found, nil
+}
+
+// errBadBlockBatch is the error checkBlockBatch wraps.
+var errBadBlockBatch = errors.New("burnclaim: the L1 blocks are not the ones asked for")
+
+// checkBlockBatch returns an error unless blocks are the blocks at heights, in order,
+// each with a header and a body. A base node answers GetBlocks with the blocks it
+// has, without an error for the rest: a host behind the tip (a failover host that
+// lags, or one that switched to a shorter chain) answers with fewer, and a node caps
+// a request at GetBlocksMaxHeights heights. Scanning such a batch as whole would
+// skip the missing heights for good, burns in them included.
+func checkBlockBatch(heights []uint64, blocks []*tari_generated.Block) error {
+	if len(blocks) != len(heights) {
+		return fmt.Errorf("%w: %d block(s) for %d height(s)", errBadBlockBatch, len(blocks), len(heights))
+	}
+	for i, blk := range blocks {
+		if blk == nil || blk.Header == nil || blk.Body == nil {
+			return fmt.Errorf("%w: the block for height %d has no header or body", errBadBlockBatch, heights[i])
+		}
+		if blk.Header.Height != heights[i] {
+			return fmt.Errorf("%w: block %d of the batch is at height %d, want %d", errBadBlockBatch, i, blk.Header.Height, heights[i])
+		}
+	}
+	return nil
 }
 
 // burnsInBlock extracts every burn from a single L1 block, scanning KERNELS ONLY
@@ -64,24 +95,26 @@ func (t *Tracker) scanRange(ctx context.Context, fromHeight, toHeight uint64) (i
 // alone already gives us everything a real, validly-mined burn's matching output
 // would tell us (specifically: the same commitment), with no missed or
 // double-counted cases and half the field-matching logic.
-func burnsInBlock(blk *tari_generated.Block) []db.BurnClaim {
+//
+// A block without a header or body, a missing kernel, or a burn kernel without a hash
+// is an error: none comes from a real node, and reading one as "no burns" could skip
+// a burn for good. l1_burn_tx_hash, the kernel hash, is burn_claims' primary key.
+func burnsInBlock(blk *tari_generated.Block) ([]db.BurnClaim, error) {
 	if blk == nil || blk.Header == nil || blk.Body == nil {
-		return nil
+		return nil, errors.New("burnclaim: an L1 block without a header or body")
 	}
 	height := blk.Header.Height
 
 	var out []db.BurnClaim
-	for _, k := range blk.Body.Kernels {
-		if k == nil || len(k.BurnCommitment) == 0 {
+	for i, k := range blk.Body.Kernels {
+		if k == nil {
+			return nil, fmt.Errorf("burnclaim: L1 block %d: kernel %d is missing", height, i)
+		}
+		if len(k.BurnCommitment) == 0 {
 			continue
 		}
 		if len(k.Hash) == 0 {
-			// Defensive: every real kernel GetBlocks returns carries a non-empty
-			// hash (it's a stored field, not computed on demand) - this should
-			// never actually happen, but l1_burn_tx_hash is this table's PRIMARY
-			// KEY, so silently keying a row on an empty string would be far worse
-			// than dropping one malformed-looking kernel and moving on.
-			continue
+			return nil, fmt.Errorf("burnclaim: L1 block %d: burn kernel %d has no hash", height, i)
 		}
 		out = append(out, db.BurnClaim{
 			L1BurnTxHash: kernelHashHex(k.Hash),
@@ -90,5 +123,5 @@ func burnsInBlock(blk *tari_generated.Block) []db.BurnClaim {
 			Status:       "pending",
 		})
 	}
-	return out
+	return out, nil
 }
