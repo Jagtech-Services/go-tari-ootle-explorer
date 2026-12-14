@@ -128,6 +128,7 @@ var _ NetworkGate = (*netcheck.Check)(nil)
 // scans/checks. *db.DB satisfies this interface as-is; tests supply a fake.
 type Store interface {
 	InsertPendingBurnClaim(ctx context.Context, b db.BurnClaim) error
+	MovePendingBurnClaim(ctx context.Context, from, to db.BurnClaim) (bool, error)
 	ListBurnClaimsByStatus(ctx context.Context, status string) ([]db.BurnClaim, error)
 	MarkBurnClaimed(ctx context.Context, commitment string, claimedAt time.Time) error
 	MarkBurnStuck(ctx context.Context, l1BurnTxHash string) error
@@ -188,6 +189,24 @@ type Tracker struct {
 	claimsNotBefore time.Time
 	// now is the clock; nil means time.Now. Tests replace it.
 	now func() time.Time
+	// logged holds the lines logOnce has logged.
+	logged map[string]bool
+}
+
+// maxLogged is how many lines logOnce remembers; past that it forgets them all.
+const maxLogged = 1000
+
+// logOnce logs line unless it has logged the same line before, so a warning that
+// holds while the scan reads the same heights again is not logged on every tick.
+func (t *Tracker) logOnce(line string) {
+	if t.logged[line] {
+		return
+	}
+	if t.logged == nil || len(t.logged) >= maxLogged {
+		t.logged = map[string]bool{}
+	}
+	t.logged[line] = true
+	log.Print(line)
 }
 
 // New constructs a Tracker.

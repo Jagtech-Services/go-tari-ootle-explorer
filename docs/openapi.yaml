@@ -468,7 +468,10 @@ components:
       properties:
         l1_burn_tx_hash:
           type: string
-          description: The L1 burn kernel's hash.
+          description: >-
+            The L1 burn kernel's hash. While the row is pending, it and
+            burn_height can change after an L1 reorg, to the kernel and block
+            the chain now holds the burn's commitment in.
         commitment:
           type: string
         claim_public_key:

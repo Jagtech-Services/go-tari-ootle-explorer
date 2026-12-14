@@ -297,13 +297,43 @@ type BurnClaim struct {
 	Status         string     `json:"status"`
 }
 
-// ErrBurnConflict is wrapped by InsertPendingBurnClaim's error when the burn cannot
-// be recorded because burn_claims holds its commitment under another kernel, or its
-// kernel with another commitment. Two burn kernels can commit to the same commitment
-// (whoever made a burn can make it again), but its claim tombstone is keyed by the
-// commitment, so only one of them can ever be claimed. The row recorded first is
-// kept. The error is not a failure of the store: a scanner must go on past it.
+// ErrBurnConflict is wrapped by InsertPendingBurnClaim's error, a *BurnConflictError,
+// when the burn cannot be recorded because burn_claims holds its commitment under
+// another kernel, its kernel with another commitment, or the same burn at another L1
+// height. One valid chain never holds a burn commitment twice: Tari's consensus
+// rejects a block holding a burn commitment the chain already has, or holding one twice
+// (validate_burn_commitment_not_in_db, base_layer/core/src/validation/aggregate_body/
+// aggregate_body_chain_validator.rs), and a kernel's hash covers its burn commitment.
+// A conflict therefore means the two burns were read from different chains (the
+// recorded one from a block a reorg has since replaced, or from an L1 host on another
+// fork) or that an L1 host answered wrongly; it is not a burn made twice. The error
+// is not a failure of the store: a scanner must go on past it.
 var ErrBurnConflict = errors.New("db: burn conflicts with a recorded burn")
+
+// BurnConflictError is InsertPendingBurnClaim's error when Seen, the burn it was
+// given, conflicts with Recorded, the row burn_claims holds (its kernel, commitment,
+// burn height and status). It wraps ErrBurnConflict.
+type BurnConflictError struct {
+	Seen     BurnClaim
+	Recorded BurnClaim
+}
+
+func (e *BurnConflictError) Error() string {
+	seen, rec := e.Seen, e.Recorded
+	switch {
+	case seen.L1BurnTxHash == rec.L1BurnTxHash && seen.Commitment == rec.Commitment:
+		return fmt.Sprintf("%v: burn kernel %s with commitment %s is recorded at L1 height %d, not %d",
+			ErrBurnConflict, rec.L1BurnTxHash, rec.Commitment, rec.BurnHeight, seen.BurnHeight)
+	case seen.L1BurnTxHash == rec.L1BurnTxHash:
+		return fmt.Sprintf("%v: burn kernel %s is recorded with commitment %s, not %s (recorded at L1 height %d, seen at %d)",
+			ErrBurnConflict, rec.L1BurnTxHash, rec.Commitment, seen.Commitment, rec.BurnHeight, seen.BurnHeight)
+	default:
+		return fmt.Sprintf("%v: burn kernel %s commits to %s, which is recorded under burn kernel %s (recorded at L1 height %d, seen at %d)",
+			ErrBurnConflict, seen.L1BurnTxHash, seen.Commitment, rec.L1BurnTxHash, rec.BurnHeight, seen.BurnHeight)
+	}
+}
+
+func (e *BurnConflictError) Unwrap() error { return ErrBurnConflict }
 
 // InsertPendingBurnClaim inserts a single newly-observed L1 burn as a 'pending' row,
 // keyed on l1_burn_tx_hash (the burn kernel's hash - see migration 0003's comment).
@@ -311,8 +341,9 @@ var ErrBurnConflict = errors.New("db: burn conflicts with a recorded burn")
 // than an error: internal/burnclaim's L1 scanner re-scans overlapping height ranges
 // across Follow ticks by design (see that package's doc comment), so re-observing
 // the same real burn is an expected, frequent event, not a bug. A burn whose kernel
-// or commitment is recorded with another commitment or kernel (both are UNIQUE) is
-// not recorded, and the error wraps ErrBurnConflict.
+// or commitment is recorded with another commitment or kernel (both are UNIQUE), or
+// whose kernel and commitment are recorded at another L1 height, is not recorded, and
+// the error is a *BurnConflictError (see ErrBurnConflict).
 func (d *DB) InsertPendingBurnClaim(ctx context.Context, b BurnClaim) error {
 	tag, err := d.Pool.Exec(ctx, `
 		INSERT INTO burn_claims (l1_burn_tx_hash, commitment, burn_height, status)
@@ -327,25 +358,42 @@ func (d *DB) InsertPendingBurnClaim(ctx context.Context, b BurnClaim) error {
 	}
 	// Not inserted: the kernel or the commitment is recorded already. The row with
 	// this kernel, if there is one, comes first.
-	var kernel, commitment string
+	var rec BurnClaim
 	err = d.Pool.QueryRow(ctx, `
-		SELECT l1_burn_tx_hash, commitment FROM burn_claims
+		SELECT l1_burn_tx_hash, commitment, burn_height, status FROM burn_claims
 		WHERE l1_burn_tx_hash = $1 OR commitment = $2
 		ORDER BY l1_burn_tx_hash = $1 DESC
 		LIMIT 1
-	`, b.L1BurnTxHash, b.Commitment).Scan(&kernel, &commitment)
+	`, b.L1BurnTxHash, b.Commitment).Scan(&rec.L1BurnTxHash, &rec.Commitment, &rec.BurnHeight, &rec.Status)
 	if err != nil {
 		// A conflicting row is never deleted, so none found is an error too.
 		return fmt.Errorf("db: insert pending burn claim %s: read the recorded burn: %w", b.L1BurnTxHash, err)
 	}
-	switch {
-	case kernel == b.L1BurnTxHash && commitment == b.Commitment:
+	if rec.L1BurnTxHash == b.L1BurnTxHash && rec.Commitment == b.Commitment && rec.BurnHeight == b.BurnHeight {
 		return nil // the same burn, seen again
-	case kernel == b.L1BurnTxHash:
-		return fmt.Errorf("%w: burn kernel %s is recorded with commitment %s, not %s", ErrBurnConflict, kernel, commitment, b.Commitment)
-	default:
-		return fmt.Errorf("%w: burn kernel %s commits to %s, which is recorded under burn kernel %s", ErrBurnConflict, b.L1BurnTxHash, b.Commitment, kernel)
 	}
+	return &BurnConflictError{Seen: b, Recorded: rec}
+}
+
+// MovePendingBurnClaim gives the pending row recorded as from the kernel and burn
+// height of to, a burn with the same commitment, and reports whether it did. It moves
+// the row only while it is still pending with from's kernel, commitment and height;
+// its status and every other column are kept. internal/burnclaim calls it for a
+// conflict (ErrBurnConflict) once the L1 block at from's height no longer holds from's
+// kernel. It is an error for to to have another commitment.
+func (d *DB) MovePendingBurnClaim(ctx context.Context, from, to BurnClaim) (bool, error) {
+	if to.Commitment != from.Commitment {
+		return false, fmt.Errorf("db: move pending burn claim %s: commitment %s is not the recorded %s",
+			from.L1BurnTxHash, to.Commitment, from.Commitment)
+	}
+	tag, err := d.Pool.Exec(ctx, `
+		UPDATE burn_claims SET l1_burn_tx_hash = $4, burn_height = $5
+		WHERE l1_burn_tx_hash = $1 AND commitment = $2 AND burn_height = $3 AND status = 'pending'
+	`, from.L1BurnTxHash, from.Commitment, from.BurnHeight, to.L1BurnTxHash, to.BurnHeight)
+	if err != nil {
+		return false, fmt.Errorf("db: move pending burn claim %s: %w", from.L1BurnTxHash, err)
+	}
+	return tag.RowsAffected() == 1, nil
 }
 
 // ListBurnClaimsByStatus returns every burn_claims row with the given status

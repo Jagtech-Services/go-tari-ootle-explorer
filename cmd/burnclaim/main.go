@@ -322,6 +322,14 @@ func (dryRunStore) InsertPendingBurnClaim(_ context.Context, b db.BurnClaim) err
 	return nil
 }
 
+// MovePendingBurnClaim moves nothing: a dry run records no burn, so it has no
+// conflicting row to move.
+func (dryRunStore) MovePendingBurnClaim(_ context.Context, from, to db.BurnClaim) (bool, error) {
+	log.Printf("burnclaim: dry-run: would move pending burn %s at L1 height %d to burn kernel %s at height %d",
+		from.L1BurnTxHash, from.BurnHeight, to.L1BurnTxHash, to.BurnHeight)
+	return false, nil
+}
+
 func (dryRunStore) ListBurnClaimsByStatus(_ context.Context, _ string) ([]db.BurnClaim, error) {
 	return nil, nil
 }

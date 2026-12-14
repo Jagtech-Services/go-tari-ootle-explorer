@@ -141,10 +141,15 @@ answer is worse than none. These follow go-tari-grpc-lib's own rules for its Oot
   each `GetBlocks` batch), and a host that misses it has failed like any other.
   An answer to `GetBlocks` that is not exactly the blocks asked for
   is that host's failure (a node behind the tip leaves out what it lacks, without an error):
-  the next host is asked, and the scan never moves past a height it has not seen. A burn
-  kernel whose commitment is recorded under another kernel is logged and passed over: the
-  first is kept, and only one of them can be claimed (the claim tombstone is per
-  commitment). L2 side: asks the indexer, through go-tari-grpc-lib's
+  the next host is asked, and the scan never moves past a height it has not seen. One valid
+  chain never holds a burn commitment twice (consensus rejects it), so a burn that conflicts
+  with a recorded one (its commitment under another kernel, its kernel with another
+  commitment, or the same burn at another height) means a reorg, L1 hosts on different forks
+  or a faulty host. The scan goes on past it. A pending row with the same commitment is moved
+  to the burn just seen only once the block at its recorded height has been read and no
+  longer holds its kernel; otherwise the row is kept and the conflict is logged once as a
+  warning for an operator.
+  L2 side: asks the indexer, through go-tari-grpc-lib's
   `ootle/indexer` client, whether each burn's claim tombstone (`tombstone_<commitment>`, which
   only a claim creates) exists. A burn is marked claimed only when the indexer serves the
   tombstone verified (or `-accept-unverified-claims` is set), and "stuck" only when it is older

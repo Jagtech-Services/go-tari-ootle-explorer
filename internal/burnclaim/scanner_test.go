@@ -101,6 +101,9 @@ type fakeL1Client struct {
 	// lagsAt, when not zero, makes the fake a host whose chain ends at that height:
 	// it leaves out the blocks above it, without an error, as a base node does.
 	lagsAt uint64
+	// failAt makes a GetBlockByHeight call that asks for one of its heights fail with
+	// that height's error.
+	failAt map[uint64]error
 	calls  [][]uint64 // records every GetBlockByHeight call's height list, for pagination assertions
 }
 
@@ -121,6 +124,11 @@ func tipAt(height uint64) *fakeL1Client {
 
 func (f *fakeL1Client) GetBlockByHeight(_ context.Context, heights []uint64) ([]*tari_generated.Block, error) {
 	f.calls = append(f.calls, heights)
+	for _, h := range heights {
+		if err := f.failAt[h]; err != nil {
+			return nil, err
+		}
+	}
 	var out []*tari_generated.Block
 	for _, h := range heights {
 		if f.lagsAt != 0 && h > f.lagsAt {
@@ -147,28 +155,74 @@ type fakeStore struct {
 	listErr        map[string]error // ListBurnClaimsByStatus fails for these statuses
 	markClaimedErr error            // MarkBurnClaimed fails when set
 	insertErr      error            // InsertPendingBurnClaim fails when set
+	moveErr        error            // MovePendingBurnClaim fails when set
 	listCalls      []string         // the status of every ListBurnClaimsByStatus call
+	moveCalls      int              // MovePendingBurnClaim calls
 }
 
 func newFakeStore() *fakeStore {
 	return &fakeStore{claimed: map[string]bool{}, stuck: map[string]bool{}}
 }
 
+// statusOf is b's status.
+func (s *fakeStore) statusOf(b db.BurnClaim) string {
+	switch {
+	case s.claimed[b.Commitment]:
+		return "claimed"
+	case s.stuck[b.L1BurnTxHash]:
+		return "stuck"
+	default:
+		return "pending"
+	}
+}
+
+// InsertPendingBurnClaim records b as the real store does: the same burn again is a
+// no-op, and a burn whose kernel, or else whose commitment, is recorded otherwise is
+// a *db.BurnConflictError naming that row.
 func (s *fakeStore) InsertPendingBurnClaim(_ context.Context, b db.BurnClaim) error {
 	if err := s.insertErr; err != nil {
 		return err
 	}
-	for _, existing := range s.pending {
-		sameKernel, sameCommitment := existing.L1BurnTxHash == b.L1BurnTxHash, existing.Commitment == b.Commitment
-		if sameKernel && sameCommitment {
-			return nil // the same burn again, as the real store
-		}
-		if sameKernel || sameCommitment {
-			return fmt.Errorf("%w: %s", db.ErrBurnConflict, b.L1BurnTxHash) // as the real store
+	rec := -1
+	for i, existing := range s.pending {
+		if existing.L1BurnTxHash == b.L1BurnTxHash {
+			rec = i
+			break
 		}
 	}
-	s.pending = append(s.pending, b)
-	return nil
+	for i, existing := range s.pending {
+		if rec < 0 && existing.Commitment == b.Commitment {
+			rec = i
+		}
+	}
+	if rec < 0 {
+		s.pending = append(s.pending, b)
+		return nil
+	}
+	recorded := s.pending[rec]
+	if recorded.L1BurnTxHash == b.L1BurnTxHash && recorded.Commitment == b.Commitment && recorded.BurnHeight == b.BurnHeight {
+		return nil
+	}
+	recorded.Status = s.statusOf(recorded)
+	return &db.BurnConflictError{Seen: b, Recorded: recorded}
+}
+
+// MovePendingBurnClaim moves the row as the real store does.
+func (s *fakeStore) MovePendingBurnClaim(_ context.Context, from, to db.BurnClaim) (bool, error) {
+	s.moveCalls++
+	if s.moveErr != nil {
+		return false, s.moveErr
+	}
+	if to.Commitment != from.Commitment {
+		return false, fmt.Errorf("commitment %s is not the recorded %s", to.Commitment, from.Commitment)
+	}
+	for i, b := range s.pending {
+		if b.L1BurnTxHash == from.L1BurnTxHash && b.Commitment == from.Commitment && b.BurnHeight == from.BurnHeight && s.statusOf(b) == "pending" {
+			s.pending[i].L1BurnTxHash, s.pending[i].BurnHeight = to.L1BurnTxHash, to.BurnHeight
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 func (s *fakeStore) ListBurnClaimsByStatus(_ context.Context, status string) ([]db.BurnClaim, error) {
@@ -178,13 +232,7 @@ func (s *fakeStore) ListBurnClaimsByStatus(_ context.Context, status string) ([]
 	}
 	var out []db.BurnClaim
 	for _, b := range s.pending {
-		cur := "pending"
-		if s.claimed[b.Commitment] {
-			cur = "claimed"
-		} else if s.stuck[b.L1BurnTxHash] {
-			cur = "stuck"
-		}
-		if cur == status {
+		if s.statusOf(b) == status {
 			out = append(out, b)
 		}
 	}
@@ -345,8 +393,11 @@ func TestScanRange_BurnKernelWithoutHashIsAnError(t *testing.T) {
 
 // TestScanRange_CommitmentUnderAnotherKernelDoesNotStopTheScan: a second burn
 // kernel committing to a recorded commitment is passed over, and the scan goes on to
-// the burns after it, rather than failing at it on every pass.
+// the burns after it, rather than failing at it on every pass. The block at the
+// recorded height still holds the recorded kernel, so the hosts disagree: the row is
+// kept, and the conflict is logged once as a warning for an operator.
 func TestScanRange_CommitmentUnderAnotherKernelDoesNotStopTheScan(t *testing.T) {
+	logged := captureLog(t)
 	l1 := tipAt(30)
 	l1.blocks[5] = burnBlock(5, 0x05)
 	l1.blocks[12] = burnBlock(12, 0x0c)
@@ -355,12 +406,23 @@ func TestScanRange_CommitmentUnderAnotherKernelDoesNotStopTheScan(t *testing.T) 
 	store := newFakeStore()
 	tr := New(l1, nil, store, 100, 1000)
 
-	found, err := tr.scanRange(context.Background(), 1, 30)
-	if err != nil {
-		t.Fatalf("scanRange() error = %v", err)
+	for scan := 1; scan <= 2; scan++ {
+		found, err := tr.scanRange(context.Background(), 1, 30)
+		if err != nil {
+			t.Fatalf("scan %d: scanRange() error = %v", scan, err)
+		}
+		if found != 3 || len(store.pending) != 2 || store.pending[0].BurnHeight != 5 || store.pending[1].BurnHeight != 25 {
+			t.Fatalf("scan %d: found = %d, pending = %v, want 3 burns seen and those at 5 and 25 recorded", scan, found, store.pending)
+		}
 	}
-	if found != 3 || len(store.pending) != 2 || store.pending[0].BurnHeight != 5 || store.pending[1].BurnHeight != 25 {
-		t.Fatalf("found = %d, pending = %v, want 3 burns seen and those at 5 and 25 recorded", found, store.pending)
+	line := "burnclaim: warning: scan range: L1 block 12: db: burn conflicts with a recorded burn: burn kernel 0c commits to 0505, " +
+		"which is recorded under burn kernel 05 (recorded at L1 height 5, seen at 12); the L1 block at height 5 still holds burn kernel 05, " +
+		"so the L1 hosts disagree. The recorded burn is kept."
+	if n := strings.Count(logged.String(), line); n != 1 || !strings.Contains(logged.String(), "an operator should check the L1 hosts") {
+		t.Errorf("logged %q; want the warning naming the commitment, both kernels and both heights logged once", logged)
+	}
+	if strings.Contains(logged.String(), "only one of them can be claimed") || store.moveCalls != 0 {
+		t.Errorf("logged %q, %d move(s); want no move, and no word that a burn can be made twice", logged, store.moveCalls)
 	}
 
 	// Any other store error stops the scan.
@@ -421,5 +483,102 @@ func TestScanRange_EmptyRange(t *testing.T) {
 	}
 	if len(l1.calls) != 0 {
 		t.Fatalf("expected no GetBlockByHeight calls for an empty range, got %d", len(l1.calls))
+	}
+}
+
+// conflictChain is an L1 chain up to height 30 whose block 12 holds burn kernel 0c
+// committing to 0505, and a store whose pending row records that commitment under
+// burn kernel 05 at height 5, a block the chain no longer holds it in.
+func conflictChain() (*fakeL1Client, *fakeStore) {
+	l1 := tipAt(30)
+	l1.blocks[12] = burnBlock(12, 0x0c)
+	l1.blocks[12].Body.Kernels[0].BurnCommitment = []byte{0x05, 0x05}
+	store := newFakeStore()
+	store.pending = []db.BurnClaim{pendingBurn("05", "0505", 5)}
+	return l1, store
+}
+
+// TestScanRange_ConflictMovesARowTheChainNoLongerHolds: the recorded kernel's block
+// no longer holds it, after a reorg, and the chain now holds the burn's commitment
+// under another kernel, or the same kernel at another height. The pending row moves
+// to the burn as the chain now holds it.
+func TestScanRange_ConflictMovesARowTheChainNoLongerHolds(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		kernel byte
+		height uint64
+	}{
+		{"commitment under another kernel", 0x0c, 12},
+		{"the same burn at another height", 0x05, 7},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			logged := captureLog(t)
+			l1, store := conflictChain()
+			delete(l1.blocks, 12)
+			l1.blocks[tc.height] = burnBlock(tc.height, tc.kernel)
+			l1.blocks[tc.height].Body.Kernels[0].BurnCommitment = []byte{0x05, 0x05}
+			tr := New(l1, nil, store, 100, 1000)
+
+			if found, err := tr.scanRange(context.Background(), 1, 30); err != nil || found != 1 {
+				t.Fatalf("scanRange() = %d, %v, want the one burn", found, err)
+			}
+			want := db.BurnClaim{L1BurnTxHash: fmt.Sprintf("%02x", tc.kernel), Commitment: "0505", BurnHeight: tc.height, Status: "pending"}
+			if len(store.pending) != 1 || store.pending[0] != want || store.statusOf(store.pending[0]) != "pending" {
+				t.Fatalf("pending = %v, want only %v", store.pending, want)
+			}
+			line := fmt.Sprintf("the L1 block at height 5 no longer holds burn kernel 05, so the burn with commitment 0505 "+
+				"is now recorded as burn kernel %02x at height %d", tc.kernel, tc.height)
+			if !strings.Contains(logged.String(), line) || strings.Contains(logged.String(), "warning") {
+				t.Errorf("logged %q, want the move and no warning", logged)
+			}
+		})
+	}
+}
+
+// TestScanRange_ConflictKeepsTheRowWithoutProof: the row is kept, with a warning for
+// an operator, when the recorded block cannot be read (a failed host shows nothing),
+// when the row is no longer pending, when the kernel comes with another commitment,
+// and when the move fails.
+func TestScanRange_ConflictKeepsTheRowWithoutProof(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		prepare func(*fakeL1Client, *fakeStore)
+		reads   int // GetBlockByHeight calls past the scan's own
+		why     string
+	}{
+		{"the recorded block cannot be read", func(l1 *fakeL1Client, _ *fakeStore) {
+			l1.failAt = map[uint64]error{5: errors.New("all 2 L1 host(s) failed")}
+		}, 1, "the L1 block at height 5, which would show whether it still holds burn kernel 05, could not be read: all 2 L1 host(s) failed"},
+		{"the recorded burn is stuck", func(_ *fakeL1Client, s *fakeStore) { s.stuck["05"] = true }, 0,
+			"the recorded burn is stuck, and only a pending one is moved"},
+		{"the recorded burn is claimed", func(_ *fakeL1Client, s *fakeStore) { s.claimed["0505"] = true }, 0,
+			"the recorded burn is claimed, and only a pending one is moved"},
+		{"the kernel with another commitment", func(l1 *fakeL1Client, _ *fakeStore) {
+			l1.blocks[12].Body.Kernels[0].Hash = []byte{0x05}
+			l1.blocks[12].Body.Kernels[0].BurnCommitment = []byte{0x06, 0x06}
+		}, 0, "a kernel's hash covers its burn commitment, so an L1 host served a wrong kernel"},
+		{"the move fails", func(_ *fakeL1Client, s *fakeStore) { s.moveErr = errors.New("connection reset") }, 1,
+			"moving it to the burn seen failed: connection reset"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			logged := captureLog(t)
+			l1, store := conflictChain()
+			tc.prepare(l1, store)
+			tr := New(l1, nil, store, 100, 1000)
+
+			if found, err := tr.scanRange(context.Background(), 10, 30); err != nil || found != 1 {
+				t.Fatalf("scanRange() = %d, %v, want the one burn seen and the scan done", found, err)
+			}
+			if len(store.pending) != 1 || store.pending[0] != pendingBurn("05", "0505", 5) {
+				t.Errorf("pending = %v, want the recorded row kept", store.pending)
+			}
+			if n := len(l1.calls) - 1; n != tc.reads {
+				t.Errorf("%d extra GetBlockByHeight call(s) %v, want %d", n, l1.calls, tc.reads)
+			}
+			if !strings.Contains(logged.String(), "burnclaim: warning: scan range: L1 block 12: ") ||
+				!strings.Contains(logged.String(), "; "+tc.why+". The recorded burn is kept.") {
+				t.Errorf("logged %q, want the warning saying %q", logged, tc.why)
+			}
+		})
 	}
 }
