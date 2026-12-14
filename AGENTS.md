@@ -114,7 +114,9 @@ answer is worse than none. These follow go-tari-grpc-lib's own rules for its Oot
   instances are ever configured, but v1 can be single-endpoint per network.
 - `internal/db` — Postgres access + embedded-SQL migration runner, same hand-rolled pattern as
   `go-tari-explorer/internal/db` (don't pull in golang-migrate for v1; the migration files are
-  already named in its convention so it's a drop-in swap later if ever needed).
+  already named in its convention so it's a drop-in swap later if ever needed). Every binary
+  calls `Migrate` at startup; it holds a Postgres advisory lock while it migrates, so binaries
+  may start at once. Never change its lock key.
 - `internal/explorer` — walks/polls the indexer for blocks, substates, transactions, template
   catalogue entries, UTXO updates; upserts into Postgres. One-shot backfill + polling follow
   modes, same shape as `go-tari-explorer/internal/indexer`.
