@@ -282,6 +282,50 @@ func TestLatestEpochCheckpoints_WalksTheShards(t *testing.T) {
 	}
 }
 
+// TestLatestCheckpointEpochForShard: the latest epoch of a recorded checkpoint whose
+// shard group holds the shard, whatever the group's bounds, and none for a shard no
+// recorded group holds.
+func TestLatestCheckpointEpochForShard(t *testing.T) {
+	database, ctx := migratedDB(t)
+
+	if epoch, ok, err := database.LatestCheckpointEpochForShard(ctx, 1); err != nil || ok {
+		t.Fatalf("nothing recorded: LatestCheckpointEpochForShard(1) = %d, %v, %v; want none", epoch, ok, err)
+	}
+
+	insertAll(ctx, t, database,
+		cp(1090, 1, 256),
+		cp(1091, 1, 128), cp(1091, 129, 256),
+		cp(1092, 1, 128),
+		cp(1093, 1, 64), cp(1093, 65, 128),
+	)
+	cases := []struct {
+		shard uint32
+		want  uint64
+		ok    bool
+	}{
+		{shard: 0, ok: false},
+		{shard: 1, want: 1093, ok: true},
+		{shard: 64, want: 1093, ok: true},
+		{shard: 65, want: 1093, ok: true},
+		{shard: 128, want: 1093, ok: true},
+		{shard: 129, want: 1091, ok: true},
+		{shard: 256, want: 1091, ok: true},
+		{shard: 257, ok: false},
+	}
+	for _, tc := range cases {
+		epoch, ok, err := database.LatestCheckpointEpochForShard(ctx, tc.shard)
+		if err != nil || ok != tc.ok || epoch != tc.want {
+			t.Errorf("LatestCheckpointEpochForShard(%d) = %d, %v, %v; want %d, %v", tc.shard, epoch, ok, err, tc.want, tc.ok)
+		}
+	}
+
+	// The global group 0-256 holds shard 0.
+	insertAll(ctx, t, database, cp(5, 0, 256))
+	if epoch, ok, err := database.LatestCheckpointEpochForShard(ctx, 0); err != nil || !ok || epoch != 5 {
+		t.Errorf("LatestCheckpointEpochForShard(0) = %d, %v, %v; want 5", epoch, ok, err)
+	}
+}
+
 // TestMigration0005_DeletesOnlyTheSyntheticBlockRow: 0005 deletes the row the
 // pre-0005 explorer made up from an all-zero checkpoint header, and nothing else.
 func TestMigration0005_DeletesOnlyTheSyntheticBlockRow(t *testing.T) {

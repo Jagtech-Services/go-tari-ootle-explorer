@@ -401,6 +401,35 @@ func TestUpsertValidatorHealth_EpochNeverRegresses(t *testing.T) {
 	}
 }
 
+// TestMaxValidatorEpoch: the highest epoch either source recorded, and none for an
+// empty table.
+func TestMaxValidatorEpoch(t *testing.T) {
+	database := connectForReadTests(t)
+	ctx := context.Background()
+
+	if epoch, ok, err := database.MaxValidatorEpoch(ctx); err != nil || ok {
+		t.Fatalf("empty table: MaxValidatorEpoch() = %d, %v, %v; want none", epoch, ok, err)
+	}
+
+	const (
+		keyA = "10780fe1b4d31f8350e4b881dccd8f8210ce056050ac6dd8cca88ca16710b044"
+		keyB = "df9ecf4c79e5ad77701cfc88c196632b353149d85810a381f469f8fc05dc1b92"
+	)
+	if err := database.UpsertValidator(ctx, Validator{PublicKey: keyA, LastSeenEpoch: 10, ShardGroupStart: 1, ShardGroupEndInclusive: 128}); err != nil {
+		t.Fatal(err)
+	}
+	epoch12, start, end := uint64(12), uint32(129), uint32(256)
+	if err := database.UpsertValidatorHealth(ctx, ValidatorHealth{PublicKey: keyB, LastSeenEpoch: &epoch12, ShardGroupStart: &start, ShardGroupEndInclusive: &end}); err != nil {
+		t.Fatal(err)
+	}
+	if err := database.UpsertValidator(ctx, Validator{PublicKey: keyB, LastSeenEpoch: 3, ShardGroupStart: 1, ShardGroupEndInclusive: 128}); err != nil {
+		t.Fatal(err)
+	}
+	if epoch, ok, err := database.MaxValidatorEpoch(ctx); err != nil || !ok || epoch != 12 {
+		t.Errorf("MaxValidatorEpoch() = %d, %v, %v; want 12", epoch, ok, err)
+	}
+}
+
 // TestUpsertValidator_EpochNeverRegresses: an indexer roster behind the stored epoch
 // (an indexer still syncing) moves neither the epoch nor the shard group.
 func TestUpsertValidator_EpochNeverRegresses(t *testing.T) {

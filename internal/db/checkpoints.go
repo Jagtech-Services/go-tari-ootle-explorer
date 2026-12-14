@@ -71,6 +71,24 @@ func (d *DB) InsertEpochCheckpoint(ctx context.Context, c EpochCheckpoint) (inse
 	return false, recordedSHA256, nil
 }
 
+// LatestCheckpointEpochForShard returns the latest epoch of a recorded checkpoint
+// whose shard group holds shard, and false when no recorded checkpoint holds it.
+func (d *DB) LatestCheckpointEpochForShard(ctx context.Context, shard uint32) (epoch uint64, ok bool, err error) {
+	err = d.Pool.QueryRow(ctx, `
+		SELECT epoch FROM epoch_checkpoints
+		WHERE shard_group_start <= $1 AND shard_group_end_inclusive >= $1
+		ORDER BY epoch DESC
+		LIMIT 1
+	`, shard).Scan(&epoch)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return 0, false, nil
+	}
+	if err != nil {
+		return 0, false, fmt.Errorf("db: latest checkpoint epoch of shard %d: %w", shard, err)
+	}
+	return epoch, true, nil
+}
+
 const epochCheckpointColumns = `epoch, shard_group_start, shard_group_end_inclusive, checkpoint_sha256, next_epoch_validator_set_hash, first_seen_at`
 
 func scanEpochCheckpoint(s rowScanner) (EpochCheckpoint, error) {

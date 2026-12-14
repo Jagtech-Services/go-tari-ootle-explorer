@@ -120,9 +120,16 @@ answer is worse than none. These follow go-tari-grpc-lib's own rules for its Oot
   already named in its convention so it's a drop-in swap later if ever needed). Every binary
   calls `Migrate` at startup; it holds a Postgres advisory lock while it migrates, so binaries
   may start at once. Never change its lock key.
-- `internal/explorer` — walks/polls the indexer for blocks, substates, transactions, template
-  catalogue entries, UTXO updates; upserts into Postgres. One-shot backfill + polling follow
-  modes, same shape as `go-tari-explorer/internal/indexer`.
+- `internal/explorer` — polls the indexer through go-tari-grpc-lib's `ootle/indexer` client
+  for the validator roster, the latest epoch checkpoint of each shard group (with the
+  checkpoints since the last one recorded for the group's first shard, read per shard), and
+  the template catalogue; upserts into Postgres. One-shot backfill + polling follow modes,
+  same shape as `go-tari-explorer/internal/indexer`. The three steps of a pass run
+  independently. A checkpoint is recorded as the SHA-256 of its served CBOR, first seen wins;
+  the same checkpoint served with other bytes (`ErrCheckpointChanged`), or an indexer more
+  than one epoch behind what is recorded (`ErrIndexerBehind`), writes nothing for that step.
+  The catalogue cursor resets after any error, and the whole catalogue is read again every
+  60 passes. It writes no `ootle_blocks` rows.
 - `internal/vnhealth` — polls validator-node JSON-RPC (go-tari-grpc-lib's `ootle/validatornode`
   client) for committee membership, consensus status, connection counts; upserts into Postgres,
   keyed by validator identity + epoch. Skips, writing nothing, a node whose `get_identity` names
@@ -150,6 +157,8 @@ answer is worse than none. These follow go-tari-grpc-lib's own rules for its Oot
   stuck-claim history) goes in separate dedicated views or extra columns, never filtered away
   entirely — it's still fully collected, just not in the default view.
 - `cmd/explorer` — CLI entrypoint for the indexer-polling subsystem (`-mode=backfill|follow`).
+  Checks the indexer's network (`internal/netcheck`) before it writes: once for a backfill,
+  until it passes and then every 10 passes when following.
 - `cmd/vnhealth` — CLI entrypoint for validator health polling.
 - `cmd/burnclaim` — CLI entrypoint for burn-claim tracking.
 - `cmd/registry` — CLI entrypoint for template registry mirroring.

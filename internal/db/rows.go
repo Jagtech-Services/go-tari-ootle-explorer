@@ -62,6 +62,19 @@ func (d *DB) UpsertValidator(ctx context.Context, v Validator) error {
 	return nil
 }
 
+// MaxValidatorEpoch returns the highest last_seen_epoch recorded for any validator,
+// by either source, and false when no validator is recorded.
+func (d *DB) MaxValidatorEpoch(ctx context.Context) (epoch uint64, ok bool, err error) {
+	var maxEpoch *uint64
+	if err := d.Pool.QueryRow(ctx, `SELECT MAX(last_seen_epoch) FROM validators`).Scan(&maxEpoch); err != nil {
+		return 0, false, fmt.Errorf("db: max validator epoch: %w", err)
+	}
+	if maxEpoch == nil {
+		return 0, false, nil
+	}
+	return *maxEpoch, true, nil
+}
+
 // ValidatorHealth is the row shape internal/vnhealth upserts into the SAME
 // `validators` table UpsertValidator (above) writes to, from a completely different
 // upstream source (tari_validator_node's own JSON-RPC, not the indexer's REST
@@ -143,11 +156,14 @@ func (d *DB) UpsertValidatorHealth(ctx context.Context, v ValidatorHealth) error
 	return nil
 }
 
-// OotleBlock is the row shape for the `ootle_blocks` table, populated by
-// internal/explorer from GET /epoch-checkpoints/latest's commit-proof header - the
-// closest real analog to a "block" tari_indexer's REST API exposes (there is no plain
-// /blocks route - see migrations/0001_init.up.sql's own doc comment, which anticipated
-// this).
+// OotleBlock is the row shape for the `ootle_blocks` table, which nothing writes any
+// more: internal/explorer records epoch checkpoints (EpochCheckpoint) instead, because
+// the v0.57 indexer serves the checkpoint header this table was derived from only as
+// CBOR. internal/server still reads the rows an older explorer wrote. What follows
+// describes how that explorer populated the table, from GET
+// /epoch-checkpoints/latest's commit-proof header - the closest real analog to a
+// "block" tari_indexer's REST API exposes (there is no plain /blocks route - see
+// migrations/0001_init.up.sql's own doc comment, which anticipated this).
 //
 // IMPORTANT CAVEAT, flagged per AGENTS.md's "don't guess, flag what you can't verify"
 // rule (see internal/indexerclient.EpochCheckpointHeader's doc comment for the full

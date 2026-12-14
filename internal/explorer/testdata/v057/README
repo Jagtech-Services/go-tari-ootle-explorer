@@ -1,0 +1,36 @@
+Byte-for-byte copies of go-tari-grpc-lib's own fixtures in
+ootle/indexer/testdata, which the library checked against the tari-ootle Rust
+source at v0.57.0 (015986c1e60e7303747b9ddf514d6f5de365bf3e, 2026-11-27).
+First copied from go-tari-grpc-lib/v3 v3.5.1-0.20261213174734-9ce94a6809b5.
+
+  validators.json                      GET /validators: epoch 1093, two
+                                       validators, shard groups 1-128 and
+                                       129-256.
+  epoch_checkpoints_shard_groups.json  GET /epoch-checkpoints/latest/shard-groups:
+                                       epoch 1092, shard groups 1-128 and
+                                       129-256, neither with a next-epoch
+                                       validator set hash.
+  epoch_checkpoints.json               GET /epoch-checkpoints of shard 1:
+                                       epochs 1091 (with a next-epoch validator
+                                       set hash) and 1092 (with its committee).
+  old_epoch_checkpoint_latest.json     GET /epoch-checkpoints/latest before
+                                       v0.57.0 (the checkpoint's header as
+                                       JSON), which the library refuses as an
+                                       invalid response.
+  templates_catalogue.json             GET /templates/catalogue: two entries,
+                                       the second without a metadata hash.
+
+The checkpoints' "checkpoint" members are placeholder CBOR ("ggEC" is [1, 2],
+"oWZWYXVsdKA=" is {"Vault": {}}), not real checkpoints: neither the library nor
+the explorer decodes them, so the tests that serve them prove that the explorer
+records the served bytes' SHA-256 and the JSON members, nothing about a
+checkpoint's content.
+
+explorer_wire_test.go serves them. TestV057FixturesMatchLibrary fails when a
+copy differs from the library at the version go.mod pins. Copy them again then,
+from this directory:
+
+  lib="$(go list -m -f '{{.Dir}}' github.com/Jagtech-Services/go-tari-grpc-lib/v3)"
+  for f in *.json; do cp "$lib/ootle/indexer/testdata/$f" .; done
+
+and review what changed against the tests that read them.
