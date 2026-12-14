@@ -62,27 +62,19 @@ func TestMigrationsParseAsValidPostgresSQL(t *testing.T) {
 // confirming both migration files apply without error and are correctly recorded in
 // schema_migrations (including the "already applied" no-op path on a second run).
 //
-// This sandbox has no reachable Postgres server (no local postgres/pg_ctl binary
-// installed, no docker available to run testcontainers-go, and nothing vendored
-// elsewhere in this ecosystem's go.sum providing one - see the dispatch report for
-// exactly what was checked) and no live one was available to test against, so this
-// test SKIPS rather than either failing the whole suite or - worse - fabricating a
-// pass. It activates automatically the moment a real DSN is available via
-// TEST_POSTGRES_DSN (CI/dev-machine Postgres) or the package's own DefaultPostgresDSN
-// default is actually reachable, so this is real coverage, gated behind an environment
-// precondition, not a permanently-skipped test.
+// It runs only when TEST_POSTGRES_DSN names a database, and SKIPS otherwise rather
+// than failing the whole suite or fabricating a pass. There is no default DSN:
+// dbtest.Reset drops every table, so the tests must never reach a database the
+// binaries use (dbtest.Reset also refuses one whose name does not contain "test").
 func TestMigrate_AppliesCleanlyAgainstRealPostgres(t *testing.T) {
-	dsn := os.Getenv("TEST_POSTGRES_DSN")
-	if dsn == "" {
-		dsn = "postgres://tari_ootle_explorer:tari_ootle_explorer@localhost:5432/tari_ootle_explorer?sslmode=disable"
-	}
+	dsn := requireTestDSN(t)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 
 	database, err := Connect(ctx, dsn)
 	if err != nil {
-		t.Skipf("SKIP: no reachable Postgres to test a real migration apply against (TEST_POSTGRES_DSN or the local default): %v", err)
+		t.Skipf("SKIP: no reachable Postgres to test a real migration apply against (TEST_POSTGRES_DSN): %v", err)
 	}
 	defer database.Close()
 
@@ -135,23 +127,18 @@ func TestMigrate_AppliesCleanlyAgainstRealPostgres(t *testing.T) {
 // those columns, while still applying B's own fields (consensus_status,
 // last_seen_epoch) on top.
 //
-// Gated behind a reachable real Postgres exactly like
-// TestMigrate_AppliesCleanlyAgainstRealPostgres above (see that test's doc comment
-// for why this sandbox has none, and DISPATCH_BRIEF.md's report for the explicit
-// "not run against a real Postgres this round" callout) - SKIPS rather than either
+// Gated behind TEST_POSTGRES_DSN exactly like
+// TestMigrate_AppliesCleanlyAgainstRealPostgres above - SKIPS rather than either
 // failing the suite or fabricating a pass.
 func TestUpsertValidatorHealth_MergesWithoutClobberingOtherSourcesFields(t *testing.T) {
-	dsn := os.Getenv("TEST_POSTGRES_DSN")
-	if dsn == "" {
-		dsn = "postgres://tari_ootle_explorer:tari_ootle_explorer@localhost:5432/tari_ootle_explorer?sslmode=disable"
-	}
+	dsn := requireTestDSN(t)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 
 	database, err := Connect(ctx, dsn)
 	if err != nil {
-		t.Skipf("SKIP: no reachable Postgres to test real upsert merge semantics against (TEST_POSTGRES_DSN or the local default): %v", err)
+		t.Skipf("SKIP: no reachable Postgres to test real upsert merge semantics against (TEST_POSTGRES_DSN): %v", err)
 	}
 	defer database.Close()
 
@@ -504,17 +491,14 @@ func TestUpsertValidator_OlderEpochDoesNotMoveShardGroup(t *testing.T) {
 // other tests in this file - SKIPS rather than failing the suite or fabricating a
 // pass.
 func TestBurnClaimRowMethods_AgainstRealPostgres(t *testing.T) {
-	dsn := os.Getenv("TEST_POSTGRES_DSN")
-	if dsn == "" {
-		dsn = "postgres://tari_ootle_explorer:tari_ootle_explorer@localhost:5432/tari_ootle_explorer?sslmode=disable"
-	}
+	dsn := requireTestDSN(t)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 
 	database, err := Connect(ctx, dsn)
 	if err != nil {
-		t.Skipf("SKIP: no reachable Postgres to test real burn_claims row methods against (TEST_POSTGRES_DSN or the local default): %v", err)
+		t.Skipf("SKIP: no reachable Postgres to test real burn_claims row methods against (TEST_POSTGRES_DSN): %v", err)
 	}
 	defer database.Close()
 
@@ -658,17 +642,14 @@ func TestBurnClaimRowMethods_AgainstRealPostgres(t *testing.T) {
 // Gated behind a reachable real Postgres exactly like this file's other live tests -
 // SKIPS rather than failing the suite or fabricating a pass.
 func TestUpsertTemplateRegistryMetadata_MergesWithoutClobberingOtherSourcesFields(t *testing.T) {
-	dsn := os.Getenv("TEST_POSTGRES_DSN")
-	if dsn == "" {
-		dsn = "postgres://tari_ootle_explorer:tari_ootle_explorer@localhost:5432/tari_ootle_explorer?sslmode=disable"
-	}
+	dsn := requireTestDSN(t)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 
 	database, err := Connect(ctx, dsn)
 	if err != nil {
-		t.Skipf("SKIP: no reachable Postgres to test real upsert merge semantics against (TEST_POSTGRES_DSN or the local default): %v", err)
+		t.Skipf("SKIP: no reachable Postgres to test real upsert merge semantics against (TEST_POSTGRES_DSN): %v", err)
 	}
 	defer database.Close()
 

@@ -15,9 +15,10 @@ import (
 // The skip message names no DSN: it can carry a password.
 func connectOrSkip(t *testing.T) *DB {
 	t.Helper()
+	dsn := requireTestDSN(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
-	database, err := Connect(ctx, testDSN())
+	database, err := Connect(ctx, dsn)
 	if err != nil {
 		t.Skip("SKIP: no reachable Postgres (set TEST_POSTGRES_DSN)")
 	}

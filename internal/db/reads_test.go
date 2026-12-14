@@ -12,14 +12,36 @@ import (
 	"github.com/Jagtech-Services/go-tari-ootle-explorer/internal/dbtest"
 )
 
-// testDSN mirrors db_test.go's own DSN resolution (TEST_POSTGRES_DSN override, else
-// the documented local-dev default) - kept as a small helper here purely to avoid
-// repeating the same six lines across every test in this file.
+// testDSN is the database this package's Postgres tests run against:
+// TEST_POSTGRES_DSN, or "" when it is unset. There is no default: the tests drop every
+// table (dbtest.Reset), so they must never fall back to a database the binaries may
+// use, such as config.DefaultPostgresDSN's.
 func testDSN() string {
-	if dsn := os.Getenv("TEST_POSTGRES_DSN"); dsn != "" {
-		return dsn
+	return os.Getenv("TEST_POSTGRES_DSN")
+}
+
+// requireTestDSN returns testDSN, skipping the test when TEST_POSTGRES_DSN is unset.
+// An empty DSN must not reach Connect: pgx would fill it from the PG* variables and
+// its own defaults.
+func requireTestDSN(t *testing.T) string {
+	t.Helper()
+	dsn := testDSN()
+	if dsn == "" {
+		t.Skip("SKIP: TEST_POSTGRES_DSN is not set; the Postgres tests run only against the database it names")
 	}
-	return "postgres://tari_ootle_explorer:tari_ootle_explorer@localhost:5432/tari_ootle_explorer?sslmode=disable"
+	return dsn
+}
+
+// TestTestDSN_HasNoDefault: with TEST_POSTGRES_DSN unset there is no database to test
+// against, in particular not the binaries' default one.
+func TestTestDSN_HasNoDefault(t *testing.T) {
+	t.Setenv("TEST_POSTGRES_DSN", "")
+	if err := os.Unsetenv("TEST_POSTGRES_DSN"); err != nil {
+		t.Fatal(err)
+	}
+	if dsn := testDSN(); dsn != "" {
+		t.Fatal("testDSN() with TEST_POSTGRES_DSN unset is not empty: the tests would drop the tables of a database nobody named")
+	}
 }
 
 // connectForReadTests connects and migrates a clean-slate database, skipping the
@@ -29,13 +51,13 @@ func testDSN() string {
 func connectForReadTests(t *testing.T) *DB {
 	t.Helper()
 
-	dsn := testDSN()
+	dsn := requireTestDSN(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 
 	database, err := Connect(ctx, dsn)
 	if err != nil {
-		t.Skipf("SKIP: no reachable Postgres to test real read methods against (TEST_POSTGRES_DSN or the local default): %v", err)
+		t.Skipf("SKIP: no reachable Postgres (TEST_POSTGRES_DSN) to test real read methods against: %v", err)
 	}
 	t.Cleanup(database.Close)
 

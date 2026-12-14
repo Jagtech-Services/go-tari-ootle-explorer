@@ -111,8 +111,9 @@ answer is worse than none. These follow go-tari-grpc-lib's own rules for its Oot
 - `internal/libfixture` — test helper: a package's `testdata/v057` copies of go-tari-grpc-lib's
   fixtures must match the pinned library byte for byte.
 - `internal/dbtest` — test helper: `Reset` drops every table the migrations create, so a
-  Postgres test starts from an empty database. A migration that adds a table must add it to
-  `dbtest.Tables`; `internal/db`'s tests fail until it does.
+  Postgres test starts from an empty database. It refuses a database whose name does not
+  contain `test`. A migration that adds a table must add it to `dbtest.Tables`;
+  `internal/db`'s tests fail until it does.
 - `internal/db` — Postgres access + embedded-SQL migration runner, same hand-rolled pattern as
   `go-tari-explorer/internal/db` (don't pull in golang-migrate for v1; the migration files are
   already named in its convention so it's a drop-in swap later if ever needed). Every binary
@@ -211,7 +212,9 @@ to `internal/vnhealth` just because they'll eventually share a DB connection poo
 ## Commands
 
 - **Build:** `go build ./...`
-- **Test:** `go test ./... -count=1`
+- **Test:** `go test ./... -count=1`. The Postgres tests skip unless `TEST_POSTGRES_DSN` is
+  set; it must name a database used for nothing else, whose name contains `test`, since they
+  drop every table in it. Run them with `-p 1`: the packages share that database.
 - **Vet:** `go vet ./...`
 - **Format:** `gofmt -l .` (should return nothing; `gofmt -w .` to fix)
 - **Tidy:** `go mod tidy`
