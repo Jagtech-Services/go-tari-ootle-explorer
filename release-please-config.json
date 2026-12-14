@@ -3,7 +3,9 @@
   "packages": {
     ".": {
       "release-type": "simple",
-      "package-name": "go-tari-ootle-explorer"
+      "package-name": "go-tari-ootle-explorer",
+      "bump-minor-pre-major": true,
+      "bump-patch-for-minor-pre-major": false
     }
   }
 }

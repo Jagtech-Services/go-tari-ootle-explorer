@@ -7,8 +7,9 @@ v1 of a Tari **Ootle** (L2 smart-contract layer) explorer platform — the L2 co
 
 One service, one Postgres store, four data surfaces:
 
-1. **Indexer explorer** — blocks, substates, transactions, UTXOs, epoch checkpoints, polled
-   from a [`tari_indexer`](https://github.com/tari-project/tari-ootle) REST API.
+1. **Indexer explorer** — the validator roster, each shard group's epoch checkpoints and the
+   template catalogue, polled from a [`tari_indexer`](https://github.com/tari-project/tari-ootle)
+   REST API.
 2. **Validator/committee health** — committee membership, consensus status, connection counts,
    polled from `tari_validator_node` JSON-RPC.
 3. **Burn-claim tracking** — joins L1 burns (via `go-tari-grpc-lib`) against their L2 claim

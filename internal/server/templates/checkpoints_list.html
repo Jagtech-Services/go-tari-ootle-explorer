@@ -1,0 +1,36 @@
+{{define "content"}}
+<h2>Epoch Checkpoints</h2>
+<p class="empty-note">One row per shard group's checkpoint at the end of an epoch, as the indexer served it. The SHA-256 is of the served checkpoint bytes, computed by this explorer: it identifies the checkpoint here and is not a block id. Nothing here is verified against the epoch's committee.</p>
+<table>
+    <thead>
+    <tr><th>Epoch</th><th>Shard Group</th><th>Checkpoint SHA-256</th><th>Next Epoch Validator Set Hash</th><th>First Seen</th></tr>
+    </thead>
+    <tbody id="checkpoints-body">
+    {{template "rows" .Checkpoints}}
+    </tbody>
+</table>
+{{end}}
+
+{{define "rows"}}
+{{range .}}
+<tr>
+    <td>{{.Epoch}}</td>
+    <td>{{.ShardGroupDisplay}}</td>
+    <td>{{.CheckpointSHA256}}</td>
+    <td>{{.NextEpochValidatorSetHashDisplay}}</td>
+    <td>{{.FirstSeenAtDisplay}}</td>
+</tr>
+{{end}}
+{{if .}}
+{{$last := index . (sub (len .) 1)}}
+<tr id="load-more-row">
+    <td colspan="5">
+        <button hx-get="/checkpoints/partial?after={{urlquery $last.Cursor}}"
+                hx-target="#load-more-row"
+                hx-swap="outerHTML">
+            Load more
+        </button>
+    </td>
+</tr>
+{{end}}
+{{end}}

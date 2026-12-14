@@ -3,8 +3,8 @@ info:
   title: go-tari-ootle-explorer API
   description: >-
     Read-only JSON API over this repo's four Ootle (L2) explorer data surfaces:
-    indexer-backed blocks, the validator roster, L1->L2 burn-claim tracking, and the
-    community template registry mirror. Every route in this namespace is served by
+    indexer-backed epoch checkpoints, the validator roster, L1->L2 burn-claim
+    tracking, and the community template registry mirror. Every route in this namespace is served by
     `internal/server/api.go` and is strictly read-only against this repo's own
     Postgres store - it never talks to `tari_indexer`/`tari_validator_node` directly
     (see that file's own doc comment).
@@ -19,7 +19,7 @@ servers:
     description: Local development (cmd/server default listen address)
 
 tags:
-  - name: blocks
+  - name: checkpoints
   - name: validators
   - name: burn-claims
   - name: templates
@@ -27,25 +27,30 @@ tags:
   - name: health
 
 paths:
-  /api/blocks:
+  /api/checkpoints:
     get:
-      operationId: listBlocks
-      tags: [blocks]
-      summary: List recently observed ootle_blocks rows
+      operationId: listCheckpoints
+      tags: [checkpoints]
+      summary: List the recorded epoch checkpoints
       description: >-
-        Same before-cursor + limit pagination shape as the HTML `/blocks` and
-        `/blocks/partial` routes collapsed into a single JSON endpoint. Rows are
-        ordered by height DESC (most recent first).
+        Every checkpoint the explorer recorded, one per shard group and epoch -
+        the same rows and order as the HTML `/checkpoints` and
+        `/checkpoints/partial` routes, collapsed into a single JSON endpoint:
+        newest epoch first and, within an epoch, in shard order. Pass the last
+        row of a page as `after` to get the next one.
       parameters:
-        - name: before
+        - name: after
           in: query
           required: false
           description: >-
-            Height cursor - returns rows with `height < before`. Defaults to the
-            maximum int64 value (i.e. the first/most-recent page) when omitted.
+            Cursor `<epoch>:<shard_group_start>-<shard_group_end_inclusive>`
+            (for example `1092:1-128`) - returns the rows that follow that one.
+            Returns the first page when omitted. Anything else is rejected with
+            a 400.
           schema:
-            type: integer
-            format: int64
+            type: string
+            pattern: "^[0-9]+:[0-9]+-[0-9]+$"
+            example: "1092:1-128"
         - name: limit
           in: query
           required: false
@@ -61,22 +66,49 @@ paths:
       responses:
         "200":
           description: >-
-            An array of blocks. An empty result is always marshaled as a JSON
+            An array of checkpoints. An empty result is always marshaled as a JSON
             array `[]`, never `null`.
           content:
             application/json:
               schema:
                 type: array
                 items:
-                  $ref: "#/components/schemas/OotleBlock"
+                  $ref: "#/components/schemas/EpochCheckpoint"
         "400":
-          description: Malformed `before` or `limit` query parameter.
+          description: Malformed `after` or `limit` query parameter.
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/ApiError"
         "500":
           description: Store/database failure.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiError"
+
+  /api/blocks:
+    get:
+      operationId: listBlocks
+      tags: [checkpoints]
+      deprecated: true
+      summary: Gone - see /api/checkpoints
+      description: >-
+        This route listed synthetic blocks the explorer derived from a
+        checkpoint header that `tari_indexer` v0.57 no longer serves as JSON.
+        The explorer records epoch checkpoints instead, served at
+        `/api/checkpoints`; this route answers 410 Gone whatever its
+        parameters.
+      responses:
+        "410":
+          description: >-
+            Gone. The error names `/api/checkpoints`, which the `Link` header
+            gives as the successor version.
+          headers:
+            Link:
+              schema:
+                type: string
+                example: '</api/checkpoints>; rel="successor-version"'
           content:
             application/json:
               schema:
@@ -155,10 +187,9 @@ paths:
       tags: [templates]
       summary: List the community template registry mirror
       description: >-
-        Same before-cursor + limit pagination shape as `/api/blocks`, but keyed
-        on a timestamp cursor (`first_seen_at`) rather than a height, matching
-        the HTML `/templates` and `/templates/partial` routes' own cursor
-        semantics. Rows are ordered by first_seen_at DESC (most recently
+        Same cursor + limit pagination shape as `/api/checkpoints`, but keyed
+        on a timestamp cursor (`first_seen_at`), matching the HTML `/templates`
+        and `/templates/partial` routes' own cursor semantics. Rows are ordered by first_seen_at DESC (most recently
         observed first).
       parameters:
         - name: before
@@ -214,8 +245,9 @@ paths:
       summary: Compact "chain tip / liveness" snapshot
       description: >-
         Assembles the three data points the HTML home page's default liveness
-        panels already surface: the most recently observed ootle_blocks row, the
-        live validator epoch summary, and the current stuck-burn-claim count.
+        panels already surface: the latest recorded checkpoint of each shard
+        group, the live validator epoch summary, and the current stuck-burn-claim
+        count.
         Each of the three sub-queries degrades INDEPENDENTLY on its own error -
         see ApiTipInfo's schema description for the exact behavior. A top-level
         500 is only returned if ALL THREE sub-queries fail.
@@ -309,53 +341,75 @@ components:
       properties:
         error:
           type: string
-          example: failed to load blocks
+          example: failed to load checkpoints
 
-    OotleBlock:
+    EpochCheckpoint:
       type: object
       description: >-
-        Mirrors `db.OotleBlock`, populated from `tari_indexer`'s
-        `GET /epoch-checkpoints/latest` commit-proof header - the closest real
-        analog to a "block" the indexer's REST API exposes (there is no plain
-        `/blocks` route).
-      required: [block_id, height, epoch, timestamp, command_count]
+        Mirrors `db.EpochCheckpoint`: one shard group's checkpoint at the end of
+        an epoch, as `tari_indexer` v0.57 serves it (`GET
+        /epoch-checkpoints/latest/shard-groups` and `GET /epoch-checkpoints`),
+        less the CBOR-encoded checkpoint itself. Nothing in it is verified
+        against the epoch's committee.
+      required:
+        - epoch
+        - shard_group_start
+        - shard_group_end_inclusive
+        - checkpoint_sha256
+        - next_epoch_validator_set_hash
+        - first_seen_at
       properties:
-        block_id:
-          type: string
-          description: >-
-            A SYNTHETIC identifier this repo computes itself (a SHA-256 hex
-            digest over the checkpoint header's own committed fields) - NOT the
-            real upstream consensus BlockId, which would need fields
-            (total_leader_fee, extra_data, protocol_version) this reduced wire
-            header doesn't carry at all. Stable and collision-safe enough to key
-            this table's rows on for v1.
-        height:
-          type: integer
-          format: int64
-          minimum: 0
         epoch:
           type: integer
           format: int64
           minimum: 0
-        timestamp:
-          type: integer
-          format: int64
-          description: >-
-            Unix seconds. This is this repo's OWN capture/OBSERVATION time (when
-            internal/explorer fetched the checkpoint), NOT a real
-            block-creation timestamp - the checkpoint header has no such field
-            at all. Treat this as "when this explorer last observed the latest
-            checkpoint".
-        command_count:
+        shard_group_start:
           type: integer
           format: int32
+          minimum: 0
+        shard_group_end_inclusive:
+          type: integer
+          format: int32
+          minimum: 0
+          maximum: 256
+        checkpoint_sha256:
+          type: string
+          pattern: "^[0-9a-f]{64}$"
           description: >-
-            Always 0 currently: the checkpoint's own committed command is a
-            single internal EndOfEpochCommand, not the shard group's actual
-            per-block transaction commands, so there is no meaningful "command
-            count" to report from this endpoint. This is consistent with 0
-            rather than actively misleading, but is NOT the same "number of
-            Commands in the block body" semantic the column name might suggest.
+            Lower-case hex SHA-256 of the checkpoint bytes the indexer served,
+            computed by this explorer: the checkpoint's identity here, not a
+            block id. The first checkpoint recorded for an epoch and shard group
+            is kept.
+        next_epoch_validator_set_hash:
+          type: string
+          nullable: true
+          pattern: "^[0-9a-f]{64}$"
+          description: Null when the indexer served none.
+        first_seen_at:
+          type: string
+          format: date-time
+          description: >-
+            When this explorer first recorded the checkpoint - not when the
+            epoch ended, which the served JSON does not say.
+
+    ApiLatestCheckpoint:
+      description: >-
+        The latest recorded checkpoint of one shard group, with how many epochs
+        it is behind the newest of them.
+      allOf:
+        - $ref: "#/components/schemas/EpochCheckpoint"
+        - type: object
+          required: [epochs_behind]
+          properties:
+            epochs_behind:
+              type: integer
+              format: int64
+              minimum: 0
+              description: >-
+                How many epochs this shard group's latest recorded checkpoint
+                is behind the newest one recorded for any group: 0 for the
+                groups at the newest epoch. A group that is behind keeps its
+                older checkpoint here; it is not the current epoch's.
 
     ValidatorRow:
       type: object
@@ -543,18 +597,24 @@ components:
         when that specific sub-query failed independently - one data source
         erroring isn't reason to fail the whole response.
       required:
-        - latest_block
+        - latest_checkpoints
         - validator_epoch_summary
         - stuck_burn_claims_count
       properties:
-        latest_block:
-          allOf:
-            - $ref: "#/components/schemas/OotleBlock"
+        latest_checkpoints:
+          type: array
           nullable: true
-          description: Null when the ootle_blocks table is empty, or when its own sub-query failed.
-        latest_block_error:
+          items:
+            $ref: "#/components/schemas/ApiLatestCheckpoint"
+          description: >-
+            The latest recorded checkpoint of each shard group, in shard order -
+            the walk `tari_indexer`'s own `GET
+            /epoch-checkpoints/latest/shard-groups` makes, so the rows can be of
+            different epochs. Empty when no checkpoint is recorded; null when its
+            own sub-query failed.
+        latest_checkpoints_error:
           type: string
-          description: Present only when the latest-block sub-query itself failed.
+          description: Present only when the latest-checkpoints sub-query itself failed.
         validator_epoch_summary:
           $ref: "#/components/schemas/ApiValidatorEpochSummary"
         validator_epoch_summary_error:

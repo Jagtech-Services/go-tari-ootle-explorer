@@ -3,21 +3,20 @@
 // asked for a JSON API "similar to https://textexplore.tari.com/?json", and after
 // clarifying directly with the user, the answer is a SEPARATE `/api/*` route
 // namespace, NOT a `?json=1` query-param alias bolted onto the existing HTML routes
-// (server.go's handleHome/handleBlocksList/etc. are untouched by this file).
+// (server.go's handleHome/handleCheckpointsList/etc. are untouched by this file).
 //
 // Each /api/* route below mirrors one existing HTML route's Store query and
 // pagination/filter semantics (see the doc comment on each handler for exactly
 // which one), but returns the raw db.* row types (JSON-tagged directly on the
-// structs themselves - see db.OotleBlock/db.ValidatorRow/db.BurnClaim's own doc
+// structs themselves - see db.EpochCheckpoint/db.ValidatorRow/db.BurnClaim's own doc
 // comments in internal/db) instead of going through server.go's HTML-only view
-// adapters (blockView, validatorView, etc.) - those exist purely for template
-// display methods like TimeString() and have no bearing on this JSON surface.
+// adapters (checkpointView, validatorView, etc.) - those exist purely for template
+// display methods like FirstSeenAtDisplay() and have no bearing on this JSON surface.
 package server
 
 import (
 	"encoding/json"
 	"log"
-	"math"
 	"net/http"
 	"strconv"
 	"strings"
@@ -28,7 +27,7 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
-// MaxAPILimit caps a client-supplied ?limit= on /api/blocks and /api/templates -
+// MaxAPILimit caps a client-supplied ?limit= on /api/checkpoints and /api/templates -
 // per DISPATCH_BRIEF_JSON_API.md's "clamp to a sane max ... to avoid an unbounded
 // query from a client-supplied limit" requirement.
 const MaxAPILimit = 100
@@ -136,21 +135,22 @@ func toAPITemplateRegistryRow(t db.TemplateRegistryRow) apiTemplateRegistryRow {
 
 // ---- /api/* handlers ----
 
-// handleAPIBlocks serves GET /api/blocks: a JSON array of db.OotleBlock rows, same
-// before-cursor + limit pagination shape as handleBlocksList/handleBlocksPartial
-// (GET /blocks and /blocks/partial) collapsed into a single endpoint - a JSON caller
-// doesn't need the HTML routes' "full page vs HTMX rows-only partial" split.
-// ?before=<height> defaults to math.MaxInt64 (first page) when omitted; ?limit=<n>
-// defaults to PageSize (25), clamped to MaxAPILimit (100).
-func (s *Server) handleAPIBlocks(w http.ResponseWriter, r *http.Request) {
-	before := int64(math.MaxInt64)
-	if raw := r.URL.Query().Get("before"); raw != "" {
-		parsed, err := strconv.ParseInt(raw, 10, 64)
+// handleAPICheckpoints serves GET /api/checkpoints: a JSON array of
+// db.EpochCheckpoint rows, the same rows and order as handleCheckpointsList/
+// handleCheckpointsPartial (GET /checkpoints and /checkpoints/partial) collapsed into
+// one endpoint: newest epoch first and, within an epoch, in shard order.
+// ?after=<epoch>:<start>-<end> (see formatCheckpointCursor) returns the rows after
+// that one, from the first when omitted; ?limit=<n> defaults to PageSize (25),
+// clamped to MaxAPILimit (100).
+func (s *Server) handleAPICheckpoints(w http.ResponseWriter, r *http.Request) {
+	var after *db.CheckpointCursor
+	if raw := r.URL.Query().Get("after"); raw != "" {
+		parsed, err := parseCheckpointCursor(raw)
 		if err != nil {
-			writeJSONError(w, http.StatusBadRequest, "invalid before parameter")
+			writeJSONError(w, http.StatusBadRequest, "invalid after parameter")
 			return
 		}
-		before = parsed
+		after = &parsed
 	}
 	limit, err := parseAPILimit(r.URL.Query().Get("limit"), PageSize)
 	if err != nil {
@@ -158,16 +158,25 @@ func (s *Server) handleAPIBlocks(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	blocks, err := s.Store.ListOotleBlocks(r.Context(), before, limit)
+	checkpoints, err := s.Store.ListEpochCheckpoints(r.Context(), after, limit)
 	if err != nil {
-		log.Printf("server: api: list blocks: %v", err)
-		writeJSONError(w, http.StatusInternalServerError, "failed to load blocks")
+		log.Printf("server: api: list epoch checkpoints: %v", err)
+		writeJSONError(w, http.StatusInternalServerError, "failed to load checkpoints")
 		return
 	}
-	if blocks == nil {
-		blocks = []db.OotleBlock{}
+	if checkpoints == nil {
+		checkpoints = []db.EpochCheckpoint{}
 	}
-	writeJSON(w, http.StatusOK, blocks)
+	writeJSON(w, http.StatusOK, checkpoints)
+}
+
+// handleAPIBlocksGone serves GET /api/blocks, which listed synthetic blocks: 410 Gone,
+// naming /api/checkpoints, also as a successor-version link (see this package's doc
+// comment).
+func (s *Server) handleAPIBlocksGone(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Link", `</api/checkpoints>; rel="successor-version"`)
+	writeJSONError(w, http.StatusGone,
+		"gone: this explorer records epoch checkpoints instead of blocks; they are served at /api/checkpoints")
 }
 
 // handleAPIValidators serves GET /api/validators: a JSON array of every
@@ -207,8 +216,8 @@ func (s *Server) handleAPIBurnClaims(w http.ResponseWriter, r *http.Request) {
 // apiTemplateRegistryRow (see that type's doc comment for the Metadata/Definition
 // design decision), same before-cursor + limit pagination shape as
 // handleTemplatesList/handleTemplatesPartial (GET /templates and
-// /templates/partial) collapsed into one endpoint, same as handleAPIBlocks does for
-// blocks. ?before=<RFC3339Nano timestamp> defaults to time.Now() (first page) when
+// /templates/partial) collapsed into one endpoint, same as handleAPICheckpoints does
+// for checkpoints. ?before=<RFC3339Nano timestamp> defaults to time.Now() (first page) when
 // omitted, matching ListTemplateRegistry's own cursor semantics; ?limit=<n> defaults
 // to PageSize (25), clamped to MaxAPILimit (100).
 func (s *Server) handleAPITemplates(w http.ResponseWriter, r *http.Request) {
@@ -250,13 +259,23 @@ type apiValidatorEpochSummary struct {
 	Count int    `json:"count"`
 }
 
+// apiLatestCheckpoint is an /api/tip-info latest_checkpoints entry: a row of
+// db.LatestEpochCheckpoints with how many epochs it is behind the newest of them
+// (see epochsBehind), 0 for the shard groups at the newest epoch.
+type apiLatestCheckpoint struct {
+	db.EpochCheckpoint
+	EpochsBehind uint64 `json:"epochs_behind"`
+}
+
 // apiTipInfo is the /api/tip-info response body. Each field's sibling
 // "<field>_error" is only present (via omitempty) when that specific sub-query
 // failed - see handleAPITipInfo's own doc comment for the independent-degradation
 // reasoning.
 type apiTipInfo struct {
-	LatestBlock                *db.OotleBlock           `json:"latest_block"`
-	LatestBlockError           string                   `json:"latest_block_error,omitempty"`
+	// LatestCheckpoints is null when its sub-query failed, and empty when no
+	// checkpoint is recorded.
+	LatestCheckpoints          []apiLatestCheckpoint    `json:"latest_checkpoints"`
+	LatestCheckpointsError     string                   `json:"latest_checkpoints_error,omitempty"`
 	ValidatorEpochSummary      apiValidatorEpochSummary `json:"validator_epoch_summary"`
 	ValidatorEpochSummaryError string                   `json:"validator_epoch_summary_error,omitempty"`
 	StuckBurnClaimsCount       int                      `json:"stuck_burn_claims_count"`
@@ -270,27 +289,32 @@ type apiTipInfo struct {
 // This repo is L2/Ootle and has no base-node equivalent in its data model, so this
 // endpoint instead assembles the closest real analog this repo's Store actually
 // has - the same three data points handleHome's default view already surfaces as
-// its own "liveness" panels: the most recently observed ootle_blocks row, the live
-// validator epoch summary, and the current stuck-burn-claim count.
+// its own "liveness" panels: the latest recorded checkpoint of each shard group
+// (db.LatestEpochCheckpoints, each with how many epochs it is behind the newest of
+// them), the live validator epoch summary, and the current stuck-burn-claim count.
 //
 // Each of the three sub-queries degrades independently on its own error, same
 // "one data source erroring isn't reason to fail the whole response" principle
 // handleHome documents for its own panels: on a sub-query error, the corresponding
-// field falls back to its zero value (nil/zero-value/0) and a sibling "<field>_error"
-// string is set instead. A top-level 500 is only returned if ALL three sub-queries
+// field falls back to its zero value (null/zero-value/0) and a sibling
+// "<field>_error" string is set instead. A top-level 500 is only returned if ALL three sub-queries
 // fail - a genuinely fully-degraded response, rather than a single flaky query
 // taking down the whole snapshot.
 func (s *Server) handleAPITipInfo(w http.ResponseWriter, r *http.Request) {
 	var out apiTipInfo
 	failures := 0
 
-	blocks, err := s.Store.ListOotleBlocks(r.Context(), math.MaxInt64, 1)
+	latest, err := s.Store.LatestEpochCheckpoints(r.Context())
 	if err != nil {
-		log.Printf("server: api: tip-info: list ootle blocks: %v", err)
-		out.LatestBlockError = "unable to load recent blocks"
+		log.Printf("server: api: tip-info: latest epoch checkpoints: %v", err)
+		out.LatestCheckpointsError = "unable to load the latest checkpoints"
 		failures++
-	} else if len(blocks) > 0 {
-		out.LatestBlock = &blocks[0]
+	} else {
+		behind := epochsBehind(latest)
+		out.LatestCheckpoints = make([]apiLatestCheckpoint, len(latest))
+		for i, c := range latest {
+			out.LatestCheckpoints[i] = apiLatestCheckpoint{EpochCheckpoint: c, EpochsBehind: behind[i]}
+		}
 	}
 
 	summary, err := s.Store.GetLiveValidatorEpochSummary(r.Context())

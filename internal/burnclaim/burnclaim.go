@@ -42,9 +42,9 @@
 // checker queries carries only a `value: u64` field (crates/engine_types/src/
 // confidential/unclaimed.rs) - no reference back to the claiming transaction's id at
 // all. claimed_at is therefore this repo's own OBSERVATION time (when CheckClaims
-// first saw the tombstone), not a real upstream claim timestamp - same
-// "flag the gap, don't fake it" pattern internal/explorer's OotleBlock.Timestamp
-// caveat already established for this repo.
+// first saw the tombstone), not a real upstream claim timestamp - the same
+// "flag the gap, don't fake it" rule as db.EpochCheckpoint's FirstSeenAt, which is
+// when the explorer first recorded a checkpoint, not when the epoch ended.
 //
 // # Verification status
 //

@@ -23,6 +23,7 @@
         .panel h3 { color: #999; font-size: 0.9rem; text-transform: uppercase; margin-bottom: 0.5rem; }
         .error-note { color: #ff8080; }
         .empty-note { color: #888; }
+        .behind-note { color: #ffb366; }
         .status-pending { color: #ffd57f; }
         .status-claimed { color: #7fffa0; }
         .status-stuck { color: #ff8080; }
@@ -34,7 +35,7 @@
 <body>
 <h1><a href="/">go-tari-ootle-explorer</a></h1>
 <nav>
-    <a href="/">Home</a> | <a href="/blocks">Blocks</a> | <a href="/validators">Validators</a> | <a href="/burn-claims">Burn Claims</a> | <a href="/templates">Templates</a> | <a href="/health">Health</a> | <a href="/api/docs">API Docs</a>
+    <a href="/">Home</a> | <a href="/checkpoints">Checkpoints</a> | <a href="/validators">Validators</a> | <a href="/burn-claims">Burn Claims</a> | <a href="/templates">Templates</a> | <a href="/health">Health</a> | <a href="/api/docs">API Docs</a>
 </nav>
 {{block "content" .}}{{end}}
 </body>

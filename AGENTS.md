@@ -43,7 +43,8 @@ working in this repository. Read this before making changes.
   one tari-ootle release (`ootle.UpstreamVersion`), checked against the Rust source by the
   library's drift checks.
 - **Versioning note:** single-module repo — release-please `release-type: simple` (matches
-  `go-tari-explorer`'s convention, not `go-tari-tools`' per-path monorepo mode).
+  `go-tari-explorer`'s convention, not `go-tari-tools`' per-path monorepo mode). Before 1.0 a
+  breaking change bumps the minor version (`bump-minor-pre-major`, as in `taripay-gateway`).
 
 ## Primary source — read this before writing any indexer/validator client code
 
@@ -129,7 +130,7 @@ answer is worse than none. These follow go-tari-grpc-lib's own rules for its Oot
   the same checkpoint served with other bytes (`ErrCheckpointChanged`), or an indexer more
   than one epoch behind what is recorded (`ErrIndexerBehind`), writes nothing for that step.
   The catalogue cursor resets after any error, and the whole catalogue is read again every
-  60 passes. It writes no `ootle_blocks` rows.
+  60 passes.
 - `internal/vnhealth` — polls validator-node JSON-RPC (go-tari-grpc-lib's `ootle/validatornode`
   client) for committee membership, consensus status, connection counts; upserts into Postgres,
   keyed by validator identity + epoch. Skips, writing nothing, a node whose `get_identity` names
@@ -152,10 +153,14 @@ answer is worse than none. These follow go-tari-grpc-lib's own rules for its Oot
   service from the indexer.
 - `internal/server` — `net/http` + `html/template`, HTMX (CDN script, no build step), same
   convention as `go-tari-explorer/internal/server`. **Progressive disclosure**: default views
-  (recent blocks/txs, live validator/shard status, recent template publishes) stay calm and
-  liveness-focused; comprehensive/noisy data (all-time totals, unconfirmed/failed probes,
-  stuck-claim history) goes in separate dedicated views or extra columns, never filtered away
-  entirely — it's still fully collected, just not in the default view.
+  (the latest checkpoint of each shard group, live validator/shard status, recent template
+  publishes) stay calm and liveness-focused; comprehensive/noisy data (every recorded
+  checkpoint, all-time totals, unconfirmed/failed probes, stuck-claim history) goes in
+  separate dedicated views or extra columns, never filtered away entirely — it's still fully
+  collected, just not in the default view. Epoch checkpoints are served at `/checkpoints` and
+  `/api/checkpoints`; `/api/tip-info`'s `latest_checkpoints` gives each shard group's latest
+  with how many epochs it is behind the newest. `/blocks` redirects to `/checkpoints`, and
+  `/blocks/partial` and `/api/blocks` answer 410 Gone.
 - `cmd/explorer` — CLI entrypoint for the indexer-polling subsystem (`-mode=backfill|follow`).
   Checks the indexer's network (`internal/netcheck`) before it writes: once for a backfill,
   until it passes and then every 10 passes when following.
@@ -216,7 +221,9 @@ four; catch failures locally first.
   incrementally as real features need new columns/tables, don't front-load speculative schema.
   `epoch_checkpoints` (0005) keeps what the indexer's JSON serves for each shard group's
   checkpoint, plus the explorer's SHA-256 of the served CBOR; the CBOR itself is not decoded,
-  and a recorded checkpoint is never overwritten.
+  and a recorded checkpoint is never overwritten. `ootle_blocks` (0001) is no longer read or
+  written; dropping it, and the synthetic rows an older explorer wrote there, is an operator's
+  decision for a later migration.
 
 ## Don't
 

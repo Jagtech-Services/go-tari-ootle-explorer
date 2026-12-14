@@ -3,7 +3,6 @@ package db
 import (
 	"context"
 	"errors"
-	"math"
 	"os"
 	"testing"
 	"time"
@@ -47,58 +46,6 @@ func connectForReadTests(t *testing.T) *DB {
 		t.Fatalf("Migrate() error = %v", err)
 	}
 	return database
-}
-
-// TestListAndGetOotleBlocks_AgainstRealPostgres is the real, live-Postgres proof for
-// this dispatch's ootle_blocks read methods: ListOotleBlocks' before-cursor + DESC
-// pagination (mirroring go-tari-explorer's own blocks-list HTMX "load more" shape -
-// see DISPATCH_BRIEF.md) and GetOotleBlock's single-row lookup, including its
-// pgx.ErrNoRows behavior for an unknown block_id.
-func TestListAndGetOotleBlocks_AgainstRealPostgres(t *testing.T) {
-	database := connectForReadTests(t)
-	ctx := context.Background()
-
-	for i, height := range []uint64{10, 20, 30} {
-		if err := database.UpsertOotleBlock(ctx, OotleBlock{
-			BlockID:      "block-" + string(rune('a'+i)),
-			Height:       height,
-			Epoch:        100,
-			Timestamp:    1000 + int64(height),
-			CommandCount: int32(i),
-		}); err != nil {
-			t.Fatalf("UpsertOotleBlock(height=%d): %v", height, err)
-		}
-	}
-
-	// First page (before=MaxInt64, limit=2): highest heights first.
-	page1, err := database.ListOotleBlocks(ctx, math.MaxInt64, 2)
-	if err != nil {
-		t.Fatalf("ListOotleBlocks(first page): %v", err)
-	}
-	if len(page1) != 2 || page1[0].Height != 30 || page1[1].Height != 20 {
-		t.Fatalf("page1 = %+v, want heights [30, 20] in DESC order", page1)
-	}
-
-	// Second page, cursored off the last row of page 1.
-	page2, err := database.ListOotleBlocks(ctx, int64(page1[len(page1)-1].Height), 2)
-	if err != nil {
-		t.Fatalf("ListOotleBlocks(second page): %v", err)
-	}
-	if len(page2) != 1 || page2[0].Height != 10 {
-		t.Fatalf("page2 = %+v, want exactly [height=10]", page2)
-	}
-
-	got, err := database.GetOotleBlock(ctx, "block-a")
-	if err != nil {
-		t.Fatalf("GetOotleBlock(block-a): %v", err)
-	}
-	if got.Height != 10 || got.Epoch != 100 {
-		t.Errorf("GetOotleBlock(block-a) = %+v, want height=10 epoch=100", got)
-	}
-
-	if _, err := database.GetOotleBlock(ctx, "does-not-exist"); !errors.Is(err, pgx.ErrNoRows) {
-		t.Errorf("GetOotleBlock(unknown) error = %v, want wrapped pgx.ErrNoRows", err)
-	}
 }
 
 // TestListAndGetValidators_AgainstRealPostgres is the real, live-Postgres proof for
