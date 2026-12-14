@@ -60,17 +60,17 @@ func TestListFeatured_RealFixture(t *testing.T) {
 	if account.TemplateAddress != "0000000000000000000000000000000000000000000000000000000000000000" {
 		t.Errorf("TemplateAddress = %q", account.TemplateAddress)
 	}
-	if account.TemplateName != "Account" {
-		t.Errorf("TemplateName = %q, want Account", account.TemplateName)
+	if account.TemplateName == nil || *account.TemplateName != "Account" {
+		t.Errorf("TemplateName = %v, want Account", account.TemplateName)
 	}
 	if account.AuthorFriendlyName != nil {
 		t.Errorf("AuthorFriendlyName = %v, want nil", account.AuthorFriendlyName)
 	}
-	if account.CodeSize != 510199 {
-		t.Errorf("CodeSize = %d, want 510199", account.CodeSize)
+	if account.CodeSize == nil || *account.CodeSize != 510199 {
+		t.Errorf("CodeSize = %v, want 510199", account.CodeSize)
 	}
-	if !account.IsFeatured {
-		t.Errorf("IsFeatured = false, want true")
+	if account.IsFeatured == nil || !*account.IsFeatured {
+		t.Errorf("IsFeatured = %v, want true", account.IsFeatured)
 	}
 	if account.MetadataHash != nil {
 		t.Errorf("MetadataHash = %v, want nil", account.MetadataHash)
@@ -87,11 +87,11 @@ func TestListFeatured_RealFixture(t *testing.T) {
 	// erroring or losing data, per this package's doc comment on why Metadata is
 	// json.RawMessage rather than a guessed Go struct.
 	stableCoin := entries[1]
-	if stableCoin.TemplateName != "TariStableCoin" {
-		t.Errorf("TemplateName = %q, want TariStableCoin", stableCoin.TemplateName)
+	if stableCoin.TemplateName == nil || *stableCoin.TemplateName != "TariStableCoin" {
+		t.Errorf("TemplateName = %v, want TariStableCoin", stableCoin.TemplateName)
 	}
-	if stableCoin.AtEpoch != 9013 {
-		t.Errorf("AtEpoch = %d, want 9013", stableCoin.AtEpoch)
+	if stableCoin.AtEpoch == nil || *stableCoin.AtEpoch != 9013 {
+		t.Errorf("AtEpoch = %v, want 9013", stableCoin.AtEpoch)
 	}
 	if len(stableCoin.Metadata) == 0 || string(stableCoin.Metadata) == "null" {
 		t.Fatalf("Metadata = %q, want a real non-null JSON object", string(stableCoin.Metadata))
@@ -386,5 +386,93 @@ func TestListFeatured_ReadsNoMoreThanTheCap(t *testing.T) {
 		if body.read > MaxResponseBytes+1 {
 			t.Errorf("status %d: read %d bytes of the answer, want at most %d", status, body.read, MaxResponseBytes+1)
 		}
+	}
+}
+
+// TestListFeatured_AbsentOrNullMembersAreNil: a member the answer leaves out, or gives
+// as null, decodes as nil, never as "", 0 or false; a member given as a zero value is
+// that value.
+func TestListFeatured_AbsentOrNullMembersAreNil(t *testing.T) {
+	const answer = `[{"template_address":"0bd8d5844741b0a76fa113f6bcd63121150961ae13c61bc4b18d92a63b98d303",` +
+		`"template_name":null,"author_public_key":null,"binary_hash":null,"at_epoch":null,"code_size":null,"is_featured":null}]`
+	client, _ := newFixtureServer(t, http.StatusOK, []byte(answer))
+	entries, err := client.ListFeatured(context.Background())
+	if err != nil || len(entries) != 1 {
+		t.Fatalf("ListFeatured() = %v, %v; want one entry", entries, err)
+	}
+	e := entries[0]
+	if e.TemplateName != nil || e.AuthorPublicKey != nil || e.BinaryHash != nil || e.AtEpoch != nil ||
+		e.CodeSize != nil || e.IsFeatured != nil || e.AuthorFriendlyName != nil || e.MetadataHash != nil {
+		t.Errorf("entry = %+v, want every member but template_address nil", e)
+	}
+
+	client, _ = newFixtureServer(t, http.StatusOK, []byte(`[{"template_address":"0bd8d5844741b0a76fa113f6bcd63121150961ae13c61bc4b18d92a63b98d303"}]`))
+	entries, err = client.ListFeatured(context.Background())
+	if err != nil || len(entries) != 1 {
+		t.Fatalf("ListFeatured() = %v, %v; want one entry", entries, err)
+	}
+	e = entries[0]
+	if e.TemplateName != nil || e.AuthorPublicKey != nil || e.BinaryHash != nil || e.AtEpoch != nil ||
+		e.CodeSize != nil || e.IsFeatured != nil {
+		t.Errorf("entry = %+v, want every absent member nil", e)
+	}
+
+	client, _ = newFixtureServer(t, http.StatusOK, []byte(`[{"template_address":"0bd8d5844741b0a76fa113f6bcd63121150961ae13c61bc4b18d92a63b98d303",`+
+		`"template_name":"","at_epoch":0,"code_size":0,"is_featured":false}]`))
+	entries, err = client.ListFeatured(context.Background())
+	if err != nil || len(entries) != 1 {
+		t.Fatalf("ListFeatured() = %v, %v; want one entry", entries, err)
+	}
+	e = entries[0]
+	if e.TemplateName == nil || *e.TemplateName != "" || e.AtEpoch == nil || *e.AtEpoch != 0 ||
+		e.CodeSize == nil || *e.CodeSize != 0 || e.IsFeatured == nil || *e.IsFeatured {
+		t.Errorf("entry = %+v, want the zero values as given", e)
+	}
+}
+
+// TestListFeatured_AnEntryWithoutAValidAddressIsADecodeError: an entry whose
+// template_address is missing, null or not 64 hex digits has no key to be recorded
+// under, so the whole answer is a DecodeError, which names the entry but not the
+// value the server sent.
+func TestListFeatured_AnEntryWithoutAValidAddressIsADecodeError(t *testing.T) {
+	const good = `{"template_address":"0bd8d5844741b0a76fa113f6bcd63121150961ae13c61bc4b18d92a63b98d303","template_name":"TariStableCoin"}`
+	for name, bad := range map[string]string{
+		"missing":   `{"template_name":"Faucet"}`,
+		"null":      `{"template_address":null,"template_name":"Faucet"}`,
+		"empty":     `{"template_address":"","template_name":"Faucet"}`,
+		"short":     `{"template_address":"0bd8d5844741b0a76fa113f6","template_name":"Faucet"}`,
+		"long":      `{"template_address":"0bd8d5844741b0a76fa113f6bcd63121150961ae13c61bc4b18d92a63b98d30300","template_name":"Faucet"}`,
+		"not hex":   `{"template_address":"zzd8d5844741b0a76fa113f6bcd63121150961ae13c61bc4b18d92a63b98d303","template_name":"Faucet"}`,
+		"0x prefix": `{"template_address":"0x0bd8d5844741b0a76fa113f6bcd63121150961ae13c61bc4b18d92a63b98d3","template_name":"Faucet"}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			client, _ := newFixtureServer(t, http.StatusOK, []byte("["+good+","+bad+"]"))
+			entries, err := client.ListFeatured(context.Background())
+			var decodeErr *DecodeError
+			if !errors.As(err, &decodeErr) || entries != nil {
+				t.Fatalf("ListFeatured() = %v, %v; want a *DecodeError and no entries", entries, err)
+			}
+			if !strings.Contains(err.Error(), "entry 1") {
+				t.Errorf("error %q does not name entry 1", err)
+			}
+			for _, leak := range []string{"zzd8", "0bd8d5844741b0a76fa113f6", "0x0b"} {
+				if strings.Contains(err.Error(), leak) {
+					t.Errorf("error %q quotes the address the server sent", err)
+				}
+			}
+		})
+	}
+}
+
+// TestListFeatured_AddressInLowerCase: an address in upper case is given in lower
+// case, the form internal/explorer records the indexer catalogue's under.
+func TestListFeatured_AddressInLowerCase(t *testing.T) {
+	client, _ := newFixtureServer(t, http.StatusOK, []byte(`[{"template_address":"0BD8D5844741B0A76FA113F6BCD63121150961AE13C61BC4B18D92A63B98D303"}]`))
+	entries, err := client.ListFeatured(context.Background())
+	if err != nil || len(entries) != 1 {
+		t.Fatalf("ListFeatured() = %v, %v; want one entry", entries, err)
+	}
+	if got := entries[0].TemplateAddress; got != "0bd8d5844741b0a76fa113f6bcd63121150961ae13c61bc4b18d92a63b98d303" {
+		t.Errorf("TemplateAddress = %q, want it in lower case", got)
 	}
 }

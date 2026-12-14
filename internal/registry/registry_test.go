@@ -3,6 +3,9 @@ package registry
 import (
 	"context"
 	"errors"
+	"net/http"
+	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -59,7 +62,13 @@ func (f *fakeStore) find(templateAddress string) (db.TemplateRegistryMetadataEnt
 	return db.TemplateRegistryMetadataEntry{}, false
 }
 
-func strPtr(s string) *string { return &s }
+func ptr[T any](v T) *T { return &v }
+
+// Two template addresses in the form ListFeatured gives: 64 lower-case hex digits.
+const (
+	accountAddr    = "0000000000000000000000000000000000000000000000000000000000000000"
+	stableCoinAddr = "0bd8d5844741b0a76fa113f6bcd63121150961ae13c61bc4b18d92a63b98d303"
+)
 
 // TestSync_UpsertsEveryFeaturedEntry covers the "everything succeeds" path against a
 // realistic, live-shaped fixture: three entries, one with a real non-null metadata
@@ -70,25 +79,25 @@ func TestSync_UpsertsEveryFeaturedEntry(t *testing.T) {
 	client := &fakeMetadataClient{
 		entries: []registrymetaclient.FeaturedTemplate{
 			{
-				TemplateAddress: "aa",
-				TemplateName:    "Account",
-				AuthorPublicKey: "00",
-				BinaryHash:      "bh-aa",
-				AtEpoch:         0,
-				CodeSize:        510199,
-				IsFeatured:      true,
+				TemplateAddress: accountAddr,
+				TemplateName:    ptr("Account"),
+				AuthorPublicKey: ptr("00"),
+				BinaryHash:      ptr("bh-aa"),
+				AtEpoch:         ptr(uint64(0)),
+				CodeSize:        ptr(int64(510199)),
+				IsFeatured:      ptr(true),
 				Metadata:        []byte("null"),
 				Definition:      []byte("null"),
 			},
 			{
-				TemplateAddress:    "bb",
-				TemplateName:       "TariStableCoin",
-				AuthorPublicKey:    "3c",
-				AuthorFriendlyName: strPtr("Some Author"),
-				BinaryHash:         "bh-bb",
-				AtEpoch:            9013,
-				CodeSize:           157535,
-				IsFeatured:         true,
+				TemplateAddress:    stableCoinAddr,
+				TemplateName:       ptr("TariStableCoin"),
+				AuthorPublicKey:    ptr("3c"),
+				AuthorFriendlyName: ptr("Some Author"),
+				BinaryHash:         ptr("bh-bb"),
+				AtEpoch:            ptr(uint64(9013)),
+				CodeSize:           ptr(int64(157535)),
+				IsFeatured:         ptr(true),
 				Metadata:           []byte(`{"category":"token","tags":["token","fungible"]}`),
 				Definition:         []byte("null"),
 			},
@@ -108,9 +117,12 @@ func TestSync_UpsertsEveryFeaturedEntry(t *testing.T) {
 		t.Fatalf("len(upserts) = %d, want 2", len(store.upserts))
 	}
 
-	account, ok := store.find("aa")
+	account, ok := store.find(accountAddr)
 	if !ok {
-		t.Fatalf("expected an upsert for template_address=aa")
+		t.Fatalf("expected an upsert for template_address=%s", accountAddr)
+	}
+	if account.AtEpoch == nil || *account.AtEpoch != 0 {
+		t.Errorf("account.AtEpoch = %v, want the 0 the answer gave", account.AtEpoch)
 	}
 	if account.TemplateName == nil || *account.TemplateName != "Account" {
 		t.Errorf("account.TemplateName = %v, want Account", account.TemplateName)
@@ -133,9 +145,9 @@ func TestSync_UpsertsEveryFeaturedEntry(t *testing.T) {
 		t.Errorf("account.AuthorFriendlyName = %v, want nil", account.AuthorFriendlyName)
 	}
 
-	stableCoin, ok := store.find("bb")
+	stableCoin, ok := store.find(stableCoinAddr)
 	if !ok {
-		t.Fatalf("expected an upsert for template_address=bb")
+		t.Fatalf("expected an upsert for template_address=%s", stableCoinAddr)
 	}
 	if stableCoin.AuthorFriendlyName == nil || *stableCoin.AuthorFriendlyName != "Some Author" {
 		t.Errorf("stableCoin.AuthorFriendlyName = %v, want \"Some Author\"", stableCoin.AuthorFriendlyName)
@@ -148,6 +160,92 @@ func TestSync_UpsertsEveryFeaturedEntry(t *testing.T) {
 	}
 	if stableCoin.Definition != nil {
 		t.Errorf("stableCoin.Definition = %q, want nil (JSON null normalized)", stableCoin.Definition)
+	}
+}
+
+// metadataServer serves answer at the metadata server's featured route, and returns
+// a real client for it.
+func metadataServer(t *testing.T, answer string) *registrymetaclient.Client {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/templates/featured" {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(answer))
+	}))
+	t.Cleanup(srv.Close)
+	return registrymetaclient.NewWithHTTPClient(srv.URL, srv.Client())
+}
+
+// TestSync_AbsentMembersAreNotWritten: through the real client, members an entry
+// leaves out or gives as null reach the store as nil, so they overwrite nothing
+// stored (db.UpsertTemplateRegistryMetadata keeps a stored value for nil), and are
+// never written as "", 0 or false.
+func TestSync_AbsentMembersAreNotWritten(t *testing.T) {
+	client := metadataServer(t, `[{"template_address":"`+stableCoinAddr+`",`+
+		`"author_public_key":null,"binary_hash":"2baac65d72f75cf7e0de433c7cab1d14d162f3c7249795c0d9add0dde59c9ce2","metadata":null}]`)
+	store := newFakeStore()
+
+	n, err := New(client, store).Sync(context.Background())
+	if err != nil || n != 1 {
+		t.Fatalf("Sync() = %d, %v; want 1, nil", n, err)
+	}
+	row, ok := store.find(stableCoinAddr)
+	if !ok {
+		t.Fatalf("no upsert for %s", stableCoinAddr)
+	}
+	if row.TemplateName != nil || row.AuthorPublicKey != nil || row.AtEpoch != nil || row.CodeSize != nil ||
+		row.IsFeatured != nil || row.AuthorFriendlyName != nil || row.MetadataHash != nil || row.Metadata != nil || row.Definition != nil {
+		t.Errorf("row = %+v, want every member the answer left out or gave as null nil", row)
+	}
+	if row.BinaryHash == nil || *row.BinaryHash != "2baac65d72f75cf7e0de433c7cab1d14d162f3c7249795c0d9add0dde59c9ce2" {
+		t.Errorf("row.BinaryHash = %v, want the one given", row.BinaryHash)
+	}
+}
+
+// TestSync_AnEntryWithoutAnAddressWritesNothing: through the real client, an answer
+// holding an entry without a template_address is an error naming that entry, and
+// nothing of it is written - in particular no row keyed "".
+func TestSync_AnEntryWithoutAnAddressWritesNothing(t *testing.T) {
+	client := metadataServer(t, `[{"template_address":"`+stableCoinAddr+`","template_name":"TariStableCoin","at_epoch":9013},`+
+		`{"template_name":"Faucet","at_epoch":12,"code_size":1,"is_featured":true}]`)
+	store := newFakeStore()
+
+	n, err := New(client, store).Sync(context.Background())
+	var decodeErr *registrymetaclient.DecodeError
+	if !errors.As(err, &decodeErr) {
+		t.Fatalf("Sync() error = %v, want a *registrymetaclient.DecodeError", err)
+	}
+	if !strings.Contains(err.Error(), "entry 1") {
+		t.Errorf("Sync() error = %q, want it to name entry 1", err)
+	}
+	if n != 0 || len(store.upserts) != 0 {
+		t.Errorf("Sync() = %d with upserts %+v, want 0 and none", n, store.upserts)
+	}
+}
+
+// TestSync_RefusesAnAddressItCannotKey: whatever client answers, Sync writes nothing
+// of a list with an entry whose address is not 64 lower-case hex digits.
+func TestSync_RefusesAnAddressItCannotKey(t *testing.T) {
+	for _, addr := range []string{"", "aa", strings.ToUpper(stableCoinAddr), stableCoinAddr + "00"} {
+		client := &fakeMetadataClient{entries: []registrymetaclient.FeaturedTemplate{
+			{TemplateAddress: accountAddr, TemplateName: ptr("Account")},
+			{TemplateAddress: addr, TemplateName: ptr("Faucet")},
+		}}
+		store := newFakeStore()
+
+		n, err := New(client, store).Sync(context.Background())
+		if err == nil {
+			t.Fatalf("address %q: Sync() error = nil, want a refusal", addr)
+		}
+		if addr != "" && strings.Contains(err.Error(), addr) {
+			t.Errorf("address %q: Sync() error %q quotes it", addr, err)
+		}
+		if n != 0 || len(store.upserts) != 0 {
+			t.Errorf("address %q: Sync() = %d with upserts %+v, want 0 and none", addr, n, store.upserts)
+		}
 	}
 }
 
@@ -179,7 +277,7 @@ func TestSync_StoreErrorPropagates(t *testing.T) {
 	wantErr := errors.New("db boom")
 	client := &fakeMetadataClient{
 		entries: []registrymetaclient.FeaturedTemplate{
-			{TemplateAddress: "aa", TemplateName: "Account", AuthorPublicKey: "00", BinaryHash: "bh"},
+			{TemplateAddress: accountAddr, TemplateName: ptr("Account"), AuthorPublicKey: ptr("00"), BinaryHash: ptr("bh")},
 		},
 	}
 	store := newFakeStore()
@@ -216,7 +314,7 @@ func TestSync_EmptyList_NoOpNoError(t *testing.T) {
 // internal/explorer/internal/vnhealth's own TestFollow_PollsUntilContextCancelled.
 func TestFollow_PollsUntilContextCancelled(t *testing.T) {
 	client := &fakeMetadataClient{entries: []registrymetaclient.FeaturedTemplate{
-		{TemplateAddress: "aa", TemplateName: "Account", AuthorPublicKey: "00", BinaryHash: "bh"},
+		{TemplateAddress: accountAddr, TemplateName: ptr("Account"), AuthorPublicKey: ptr("00"), BinaryHash: ptr("bh")},
 	}}
 	store := newFakeStore()
 	r := New(client, store)

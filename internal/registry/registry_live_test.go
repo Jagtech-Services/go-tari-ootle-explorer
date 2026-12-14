@@ -67,7 +67,11 @@ func TestSync_AgainstLiveMetadataServerAndRealPostgres(t *testing.T) {
 	if len(entries) == 0 {
 		t.Skip("SKIP: live metadata server returned zero featured templates - nothing to verify Sync against")
 	}
-	t.Logf("live metadata server: %d featured template(s), first = %q (%s)", len(entries), entries[0].TemplateName, entries[0].TemplateAddress)
+	firstName := "<absent>"
+	if entries[0].TemplateName != nil {
+		firstName = *entries[0].TemplateName
+	}
+	t.Logf("live metadata server: %d featured template(s), first = %q (%s)", len(entries), firstName, entries[0].TemplateAddress)
 
 	r := New(client, database)
 	n, err := r.Sync(ctx)

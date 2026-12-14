@@ -230,12 +230,16 @@ type TemplateRegistryMetadataEntry struct {
 //
 // Same mechanics as db.UpsertValidatorHealth (see that method's doc comment for the
 // full reasoning): every column's UPDATE assignment is
-// `COALESCE($n, template_registry.column)`, reading the RAW QUERY PARAMETER directly,
-// NOT `EXCLUDED.column` - because the INSERT branch's own `COALESCE($n, empty-default)`-style
-// defaults (needed to satisfy this table's NOT NULL columns for a genuinely new
-// template_address internal/registry observes before internal/explorer ever does)
-// would otherwise get read back by an EXCLUDED-based UPDATE clause and incorrectly
-// preferred over a real, already-stored value on every conflict.
+// `COALESCE($n, template_registry.column)`, so a nil field leaves the stored value.
+// A template_address with no row yet gets one only when template_name,
+// author_public_key, binary_hash and at_epoch are all known: those columns are NOT
+// NULL, and a placeholder such as "" or 0 would show as data. Otherwise nothing is
+// written, and the template appears once internal/explorer's catalogue walk, or a
+// complete metadata-server entry, describes it. is_featured, when nil, takes its
+// column default false, which the column documents as "not known to be featured".
+// The update runs first; the insert only when it found no row. Should another writer
+// insert the same template_address in between, the insert yields to it (ON CONFLICT
+// DO NOTHING), and this call's values wait for the next sync.
 //
 // This is deliberately used for EVERY shared column (template_name/author_public_key/
 // binary_hash/at_epoch/metadata_hash), not just the five metadata-server-only ones:
@@ -251,25 +255,30 @@ type TemplateRegistryMetadataEntry struct {
 // round.
 func (d *DB) UpsertTemplateRegistryMetadata(ctx context.Context, t TemplateRegistryMetadataEntry) error {
 	_, err := d.Pool.Exec(ctx, `
+		WITH upd AS (
+			UPDATE template_registry SET
+				template_name = COALESCE($2::text, template_registry.template_name),
+				author_public_key = COALESCE($3::text, template_registry.author_public_key),
+				binary_hash = COALESCE($4::text, template_registry.binary_hash),
+				at_epoch = COALESCE($5::bigint, template_registry.at_epoch),
+				metadata_hash = COALESCE($6::text, template_registry.metadata_hash),
+				author_friendly_name = COALESCE($7::text, template_registry.author_friendly_name),
+				code_size = COALESCE($8::bigint, template_registry.code_size),
+				is_featured = COALESCE($9::boolean, template_registry.is_featured),
+				metadata = COALESCE($10::jsonb, template_registry.metadata),
+				definition = COALESCE($11::jsonb, template_registry.definition)
+			WHERE template_address = $1
+			RETURNING 1
+		)
 		INSERT INTO template_registry (
 			template_address, template_name, author_public_key, binary_hash, at_epoch,
 			metadata_hash, author_friendly_name, code_size, is_featured, metadata, definition
 		)
-		VALUES (
-			$1, COALESCE($2, ''), COALESCE($3, ''), COALESCE($4, ''), COALESCE($5, 0),
-			$6, $7, $8, COALESCE($9, false), $10, $11
-		)
-		ON CONFLICT (template_address) DO UPDATE SET
-			template_name = COALESCE($2, template_registry.template_name),
-			author_public_key = COALESCE($3, template_registry.author_public_key),
-			binary_hash = COALESCE($4, template_registry.binary_hash),
-			at_epoch = COALESCE($5, template_registry.at_epoch),
-			metadata_hash = COALESCE($6, template_registry.metadata_hash),
-			author_friendly_name = COALESCE($7, template_registry.author_friendly_name),
-			code_size = COALESCE($8, template_registry.code_size),
-			is_featured = COALESCE($9, template_registry.is_featured),
-			metadata = COALESCE($10, template_registry.metadata),
-			definition = COALESCE($11, template_registry.definition)
+		SELECT $1, $2::text, $3::text, $4::text, $5::bigint,
+			$6::text, $7::text, $8::bigint, COALESCE($9::boolean, false), $10::jsonb, $11::jsonb
+		WHERE NOT EXISTS (SELECT 1 FROM upd)
+			AND $2::text IS NOT NULL AND $3::text IS NOT NULL AND $4::text IS NOT NULL AND $5::bigint IS NOT NULL
+		ON CONFLICT (template_address) DO NOTHING
 	`,
 		t.TemplateAddress, t.TemplateName, t.AuthorPublicKey, t.BinaryHash, t.AtEpoch,
 		t.MetadataHash, t.AuthorFriendlyName, t.CodeSize, t.IsFeatured, t.Metadata, t.Definition,

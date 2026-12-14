@@ -758,26 +758,91 @@ func TestUpsertTemplateRegistryMetadata_MergesWithoutClobberingOtherSourcesField
 	}
 
 	// Finally: a brand-new template_address internal/registry observes before
-	// internal/explorer ever does must insert cleanly with placeholder defaults for
-	// the NOT NULL catalogue columns, not fail the insert.
+	// internal/explorer ever does gets no row while any NOT NULL catalogue column is
+	// unknown: a placeholder ("" or 0) would show as data.
 	const newAddr = "0000000000000000000000000000000000000000000000000000000000000002"
 	newCodeSize := int64(324798)
+	for _, partial := range []TemplateRegistryMetadataEntry{
+		{TemplateAddress: newAddr, CodeSize: &newCodeSize},
+		{TemplateAddress: newAddr, TemplateName: ptr("Faucet"), AuthorPublicKey: ptr("00"), BinaryHash: ptr("bh"), CodeSize: &newCodeSize},
+		{TemplateAddress: newAddr, TemplateName: ptr("Faucet"), AuthorPublicKey: ptr("00"), AtEpoch: ptr(uint64(7)), IsFeatured: ptr(true)},
+	} {
+		if err := database.UpsertTemplateRegistryMetadata(ctx, partial); err != nil {
+			t.Fatalf("UpsertTemplateRegistryMetadata() [new template_address, partial] error = %v", err)
+		}
+		var n int
+		if err := database.Pool.QueryRow(ctx, `SELECT count(*) FROM template_registry WHERE template_address = $1`, newAddr).Scan(&n); err != nil {
+			t.Fatalf("count rows: %v", err)
+		}
+		if n != 0 {
+			t.Fatalf("a partial entry for an unknown template wrote a row, want none")
+		}
+	}
+
+	// With every catalogue column known it inserts, as given; an is_featured it does
+	// not know is false, "not known to be featured".
 	if err := database.UpsertTemplateRegistryMetadata(ctx, TemplateRegistryMetadataEntry{
 		TemplateAddress: newAddr,
+		TemplateName:    ptr("Faucet"),
+		AuthorPublicKey: ptr("00"),
+		BinaryHash:      ptr("bh"),
+		AtEpoch:         ptr(uint64(0)),
 		CodeSize:        &newCodeSize,
 	}); err != nil {
-		t.Fatalf("UpsertTemplateRegistryMetadata() [new template_address, partial] error = %v", err)
+		t.Fatalf("UpsertTemplateRegistryMetadata() [new template_address, complete] error = %v", err)
 	}
 	var newName, newAuthor, newBinaryHash string
 	var newAtEpoch int64
+	var newIsFeatured bool
 	err = database.Pool.QueryRow(ctx,
-		`SELECT template_name, author_public_key, binary_hash, at_epoch FROM template_registry WHERE template_address = $1`, newAddr,
-	).Scan(&newName, &newAuthor, &newBinaryHash, &newAtEpoch)
+		`SELECT template_name, author_public_key, binary_hash, at_epoch, code_size, is_featured FROM template_registry WHERE template_address = $1`, newAddr,
+	).Scan(&newName, &newAuthor, &newBinaryHash, &newAtEpoch, &gotCodeSize, &newIsFeatured)
 	if err != nil {
 		t.Fatalf("query newly-inserted row: %v", err)
 	}
-	if newName != "" || newAuthor != "" || newBinaryHash != "" || newAtEpoch != 0 {
-		t.Errorf("new row = name=%q author=%q binary_hash=%q at_epoch=%d, want all empty/0 placeholders", newName, newAuthor, newBinaryHash, newAtEpoch)
+	if newName != "Faucet" || newAuthor != "00" || newBinaryHash != "bh" || newAtEpoch != 0 ||
+		gotCodeSize == nil || *gotCodeSize != newCodeSize || newIsFeatured {
+		t.Errorf("new row = name=%q author=%q binary_hash=%q at_epoch=%d code_size=%v is_featured=%v, want the values given and is_featured false",
+			newName, newAuthor, newBinaryHash, newAtEpoch, gotCodeSize, newIsFeatured)
+	}
+
+	// On a stored row, an entry of nil members changes nothing, and a member given as
+	// a zero value replaces the stored one.
+	readAll := func() string {
+		t.Helper()
+		var row string
+		if err := database.Pool.QueryRow(ctx, `SELECT row_to_json(t)::text FROM (
+			SELECT template_name, author_public_key, binary_hash, at_epoch, metadata_hash,
+				author_friendly_name, code_size, is_featured, metadata, definition
+			FROM template_registry WHERE template_address = $1) t`, addr).Scan(&row); err != nil {
+			t.Fatalf("read row: %v", err)
+		}
+		return row
+	}
+	before := readAll()
+	if err := database.UpsertTemplateRegistryMetadata(ctx, TemplateRegistryMetadataEntry{TemplateAddress: addr}); err != nil {
+		t.Fatalf("UpsertTemplateRegistryMetadata() [nil members] error = %v", err)
+	}
+	if after := readAll(); after != before {
+		t.Errorf("an entry of nil members changed the row:\n got %s\nwant %s", after, before)
+	}
+	if err := database.UpsertTemplateRegistryMetadata(ctx, TemplateRegistryMetadataEntry{
+		TemplateAddress: addr,
+		AtEpoch:         ptr(uint64(0)),
+		CodeSize:        ptr(int64(0)),
+		IsFeatured:      ptr(false),
+	}); err != nil {
+		t.Fatalf("UpsertTemplateRegistryMetadata() [zero values] error = %v", err)
+	}
+	err = database.Pool.QueryRow(ctx,
+		`SELECT template_name, at_epoch, code_size, is_featured FROM template_registry WHERE template_address = $1`, addr,
+	).Scan(&gotName, &gotAtEpoch, &gotCodeSize, &gotIsFeatured)
+	if err != nil {
+		t.Fatalf("query row after zero values: %v", err)
+	}
+	if gotName != "TariStableCoin" || gotAtEpoch != 0 || gotCodeSize == nil || *gotCodeSize != 0 || gotIsFeatured {
+		t.Errorf("row = name=%q at_epoch=%d code_size=%v is_featured=%v, want the name kept and the zero values given",
+			gotName, gotAtEpoch, gotCodeSize, gotIsFeatured)
 	}
 }
 

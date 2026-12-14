@@ -59,6 +59,8 @@ import (
 	"strings"
 	"time"
 	"unicode"
+
+	"github.com/Jagtech-Services/go-tari-grpc-lib/v3/ootle/indexer"
 )
 
 // DefaultTimeout bounds a single request's total round-trip time - internal/registry's
@@ -205,6 +207,10 @@ func withoutURL(err error) error {
 // ListFeatured fetches GET /api/templates/featured - the one confirmed-working
 // read/list route this server exposes (see this package's doc comment for the "no
 // unfiltered list route" gap this deliberately does NOT paper over).
+//
+// An answer with an entry whose template_address is missing, null or not 64 hex
+// digits is a DecodeError, as a whole: such an entry has no key to be recorded
+// under. Every address is returned in lower case.
 func (c *Client) ListFeatured(ctx context.Context) ([]FeaturedTemplate, error) {
 	const op = "ListFeatured"
 	var out []FeaturedTemplate
@@ -214,6 +220,17 @@ func (c *Client) ListFeatured(ctx context.Context) ([]FeaturedTemplate, error) {
 	if out == nil {
 		// "null" decodes without error but is no list: it must not read as none.
 		return nil, fmt.Errorf("registrymetaclient: %s: %w", op, &DecodeError{Op: op, Err: errors.New("the answer is null, not a list")})
+	}
+	for i := range out {
+		// The value is not quoted: it is whatever the server sent.
+		if out[i].TemplateAddress == "" {
+			return nil, fmt.Errorf("registrymetaclient: %s: %w", op, &DecodeError{Op: op, Err: fmt.Errorf("entry %d has no template_address", i)})
+		}
+		addr, err := indexer.ParseHash32(out[i].TemplateAddress)
+		if err != nil {
+			return nil, fmt.Errorf("registrymetaclient: %s: %w", op, &DecodeError{Op: op, Err: fmt.Errorf("entry %d: template_address is not 64 hex digits", i)})
+		}
+		out[i].TemplateAddress = addr.String()
 	}
 	return out, nil
 }
