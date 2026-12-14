@@ -3,12 +3,15 @@ package registrymetaclient
 import (
 	"context"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"unicode/utf8"
 )
 
 // readFixture returns the raw bytes of a real, live-captured response saved under
@@ -182,5 +185,206 @@ func TestListFeatured_NetworkError(t *testing.T) {
 	var netErr *NetworkError
 	if !errors.As(err, &netErr) {
 		t.Fatalf("errors.As(%v, &NetworkError{}) = false, want true", err)
+	}
+}
+
+// TestListFeatured_NetworkErrorHasNoURL confirms a failed request's error names no
+// part of the base URL's credentials: net/http's errors start with the URL.
+func TestListFeatured_NetworkErrorHasNoURL(t *testing.T) {
+	client := New("http://alice:s3cret@127.0.0.1:1/community-templates")
+
+	_, err := client.ListFeatured(context.Background())
+	var netErr *NetworkError
+	if !errors.As(err, &netErr) {
+		t.Fatalf("ListFeatured() error = %v, want a *NetworkError", err)
+	}
+	for _, leak := range []string{"s3cret", "alice", "community-templates", "http://"} {
+		if strings.Contains(err.Error(), leak) {
+			t.Errorf("error %q contains %q", err, leak)
+		}
+	}
+
+	// A base URL that does not parse: its error is the parse error alone.
+	_, err = New("http://alice:s3cret@127.0.0.1:port/x").ListFeatured(context.Background())
+	if !errors.As(err, &netErr) || strings.Contains(err.Error(), "s3cret") || strings.Contains(err.Error(), "alice") {
+		t.Errorf("ListFeatured() with a bad base URL: error = %v, want a *NetworkError without its credentials", err)
+	}
+}
+
+// TestListFeatured_StatusErrorRedactsAnEchoedRequest confirms a non-2xx answer that
+// echoes the request (a proxy's error page) loses the base URL's credentials, and is
+// cut short.
+func TestListFeatured_StatusErrorRedactsAnEchoedRequest(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusBadGateway)
+		_, _ = w.Write([]byte("bad gateway for " + r.Header.Get("Authorization") + "\nfake log line " + r.URL.String() + " " + strings.Repeat("x", 2000)))
+	}))
+	t.Cleanup(srv.Close)
+	u, err := url.Parse(srv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	u.User = url.UserPassword("alice", "s3cret")
+	client := NewWithHTTPClient(u.String()+"/community-templates", srv.Client())
+
+	_, err = client.ListFeatured(context.Background())
+	var statusErr *StatusError
+	if !errors.As(err, &statusErr) || statusErr.StatusCode != http.StatusBadGateway {
+		t.Fatalf("ListFeatured() error = %v, want a 502 *StatusError", err)
+	}
+	for _, leak := range []string{"s3cret", "alice", "YWxpY2U6czNjcmV0"} {
+		if strings.Contains(err.Error(), leak) {
+			t.Errorf("error contains %q: %s", leak, err)
+		}
+	}
+	if !strings.Contains(statusErr.Body, "bad gateway for Basic [redacted]") {
+		t.Errorf("Body = %q, want the answer with the credentials replaced", statusErr.Body)
+	}
+	if strings.ContainsAny(statusErr.Body, "\r\n") || !strings.Contains(statusErr.Body, "[redacted] fake log line") {
+		t.Errorf("Body = %q, want its line break made a space", statusErr.Body)
+	}
+	if len(statusErr.Body) > maxErrorBodyBytes+len(" ... (truncated)") || !strings.HasSuffix(statusErr.Body, "(truncated)") {
+		t.Errorf("Body is %d bytes, want it cut to %d", len(statusErr.Body), maxErrorBodyBytes)
+	}
+}
+
+// TestListFeatured_OversizeAnswerIsAnError confirms a 2xx answer larger than
+// MaxResponseBytes is a DecodeError, not decoded from a truncated read.
+func TestListFeatured_OversizeAnswerIsAnError(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte("[" + strings.Repeat(" ", MaxResponseBytes) + "]"))
+	}))
+	t.Cleanup(srv.Close)
+
+	_, err := NewWithHTTPClient(srv.URL, srv.Client()).ListFeatured(context.Background())
+	var decodeErr *DecodeError
+	if !errors.As(err, &decodeErr) || !strings.Contains(err.Error(), "larger than") {
+		t.Fatalf("ListFeatured() error = %v, want a *DecodeError for the size", err)
+	}
+}
+
+// TestURLSecrets confirms which parts of a base URL a StatusError's Body loses: the
+// credentials wherever net/http or the configuration put them, and nothing shorter
+// than the minimums.
+func TestURLSecrets(t *testing.T) {
+	got := map[string]bool{}
+	for _, s := range urlSecrets("https://alice:s3cret@meta.example:8443/tok3n%20in%20the%20path/eightchr/sevench/api?key=k3y-value&x=ab&y=abc&z=sp%20ace") {
+		got[s] = true
+	}
+	for _, want := range []string{
+		"s3cret", "alice", "YWxpY2U6czNjcmV0", // userinfo and its Basic value
+		"tok3n in the path", "tok3n%20in%20the%20path", "eightchr", // long path segments, as given and escaped
+		"/tok3n%20in%20the%20path/eightchr/sevench/api", "/tok3n in the path/eightchr/sevench/api", // the path, escaped and not
+		"k3y-value", "abc", "key%3Dk3y-value%26x%3Dab%26y%3Dabc%26z%3Dsp%2520ace", // query values, the query escaped
+		"sp+ace", "sp%20ace", // a value query- and path-escaped
+	} {
+		if !got[want] {
+			t.Errorf("urlSecrets() lacks %q", want)
+		}
+	}
+	for _, short := range []string{"api", "ab", "x", "sevench"} {
+		if got[short] {
+			t.Errorf("urlSecrets() has %q, shorter than the minimum for its kind", short)
+		}
+	}
+	list := urlSecrets("https://alice:s3cret@meta.example/tok3n-in-the-path")
+	if len(list) == 0 {
+		t.Fatal("urlSecrets() is empty")
+	}
+	for i := 1; i < len(list); i++ {
+		if len(list[i]) > len(list[i-1]) {
+			t.Fatalf("urlSecrets() is not longest first: %q before %q", list[i-1], list[i])
+		}
+	}
+}
+
+// TestErrorBody confirms where a StatusError's Body is cut: after maxErrorBodyBytes
+// bytes, and never inside a UTF-8 character.
+func TestErrorBody(t *testing.T) {
+	c := New("http://127.0.0.1:1")
+	if got := c.errorBody([]byte(" \n not found\n")); got != "not found" {
+		t.Errorf("Body = %q, want the answer without the space around it", got)
+	}
+	if got := c.errorBody([]byte(strings.Repeat("x", maxErrorBodyBytes))); got != strings.Repeat("x", maxErrorBodyBytes) {
+		t.Errorf("a %d-byte body: Body = %q, want it whole", maxErrorBodyBytes, got)
+	}
+	if got := c.errorBody([]byte(strings.Repeat("x", maxErrorBodyBytes+1))); got != strings.Repeat("x", maxErrorBodyBytes)+" ... (truncated)" {
+		t.Errorf("a %d-byte body: Body = %q, want it cut", maxErrorBodyBytes+1, got)
+	}
+	// The cut falls inside "é": the half character is dropped.
+	got := c.errorBody([]byte(strings.Repeat("x", maxErrorBodyBytes-1) + "éyyy"))
+	if got != strings.Repeat("x", maxErrorBodyBytes-1)+" ... (truncated)" || !utf8.ValidString(got) {
+		t.Errorf("Body = %q, want the cut before the split character", got)
+	}
+}
+
+// TestListFeatured_AnswerOfExactlyTheCapDecodes confirms the size cap is not one byte
+// short: an answer of exactly MaxResponseBytes is read and decoded.
+func TestListFeatured_AnswerOfExactlyTheCapDecodes(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("[" + strings.Repeat(" ", MaxResponseBytes-2) + "]"))
+	}))
+	t.Cleanup(srv.Close)
+
+	got, err := NewWithHTTPClient(srv.URL, srv.Client()).ListFeatured(context.Background())
+	if err != nil || got == nil || len(got) != 0 {
+		t.Fatalf("ListFeatured() = %v, %v, want an empty list", got, err)
+	}
+}
+
+// TestListFeatured_NullIsAnError confirms a "null" answer, which decodes without
+// error, is a DecodeError and not an empty list.
+func TestListFeatured_NullIsAnError(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("null"))
+	}))
+	t.Cleanup(srv.Close)
+
+	got, err := NewWithHTTPClient(srv.URL, srv.Client()).ListFeatured(context.Background())
+	var decodeErr *DecodeError
+	if !errors.As(err, &decodeErr) || got != nil {
+		t.Fatalf("ListFeatured() = %v, %v, want a *DecodeError", got, err)
+	}
+}
+
+// countingBody is an answer body of n spaces that counts the bytes read from it.
+type countingBody struct {
+	n, read int
+}
+
+func (b *countingBody) Read(p []byte) (int, error) {
+	if b.read >= b.n {
+		return 0, io.EOF
+	}
+	k := min(len(p), b.n-b.read)
+	for i := range p[:k] {
+		p[i] = ' '
+	}
+	b.read += k
+	return k, nil
+}
+
+func (b *countingBody) Close() error { return nil }
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+// TestListFeatured_ReadsNoMoreThanTheCap confirms an oversize answer is not read
+// whole: the client stops one byte past MaxResponseBytes, for a 2xx answer and for
+// an error status.
+func TestListFeatured_ReadsNoMoreThanTheCap(t *testing.T) {
+	for _, status := range []int{http.StatusOK, http.StatusBadGateway} {
+		body := &countingBody{n: 3 * MaxResponseBytes}
+		client := NewWithHTTPClient("http://meta.invalid", &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			return &http.Response{StatusCode: status, Body: body, Header: http.Header{}, Request: r}, nil
+		})})
+		if _, err := client.ListFeatured(context.Background()); err == nil {
+			t.Fatalf("status %d: ListFeatured() error = nil, want an error", status)
+		}
+		if body.read > MaxResponseBytes+1 {
+			t.Errorf("status %d: read %d bytes of the answer, want at most %d", status, body.read, MaxResponseBytes+1)
+		}
 	}
 }

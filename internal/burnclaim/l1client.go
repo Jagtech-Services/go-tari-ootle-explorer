@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/url"
 	"sync"
 	"time"
 
@@ -82,6 +83,12 @@ type GRPCClient struct {
 	now       func() time.Time   // nil: time.Now; tests replace it
 }
 
+// hostLabel names the idx-th configured host in errors: "l1[idx]", as vnhealth names
+// its validator endpoints. The configured target itself stays out of errors and logs,
+// since it can name more than a host and port (connAt drops it from gRPC's errors
+// too); gRPC's errors can still name the address it dialled.
+func hostLabel(idx int) string { return fmt.Sprintf("l1[%d]", idx) }
+
 // NewGRPCClient constructs a GRPCClient for the given list of "host:port" L1
 // base-node GRPC targets (config.NetworkConfig.L1BaseNodeGRPCHosts - never a
 // hardcoded default beyond this package's local-dev fallback, per AGENTS.md's
@@ -125,7 +132,7 @@ func (c *GRPCClient) CheckNetwork(ctx context.Context) (int, error) {
 	for idx := range c.hosts {
 		conn, err := c.connAt(idx)
 		if err != nil {
-			errs = append(errs, fmt.Errorf("%s: dial: %w", c.hosts[idx], err))
+			errs = append(errs, fmt.Errorf("%s: dial: %w", hostLabel(idx), err))
 			continue
 		}
 		if err := c.checkHost(ctx, idx, tari_generated.NewBaseNodeClient(conn)); err != nil {
@@ -143,7 +150,7 @@ func (c *GRPCClient) CheckNetwork(ctx context.Context) (int, error) {
 // checkHost returns nil when host idx has reported the client's network within
 // NetworkRecheckAfter, asking it again otherwise. Once any host has reported another
 // network, it returns that ErrWrongNetwork error for every host without asking. Its
-// errors name the host.
+// errors name the host by its label (hostLabel).
 func (c *GRPCClient) checkHost(ctx context.Context, idx int, client tari_generated.BaseNodeClient) error {
 	c.mu.Lock()
 	if c.wrong != nil {
@@ -163,13 +170,13 @@ func (c *GRPCClient) checkHost(ctx context.Context, idx int, client tari_generat
 		if status.Code(err) == codes.PermissionDenied {
 			return fmt.Errorf("%s: network check: the base node does not allow GetVersion, which "+
 				"burnclaim needs to check its network (grpc_server_allow_methods has it by default): %w",
-				c.hosts[idx], err)
+				hostLabel(idx), err)
 		}
-		return fmt.Errorf("%s: network check: %w", c.hosts[idx], err)
+		return fmt.Errorf("%s: network check: %w", hostLabel(idx), err)
 	}
 	if got := resp.GetNetwork(); got != uint32(c.network.Byte()) {
 		wrong := fmt.Errorf("%w: %s reports %s, and burnclaim runs on %s",
-			ErrWrongNetwork, c.hosts[idx], describeNetworkValue(got), describeNetwork(c.network))
+			ErrWrongNetwork, hostLabel(idx), describeNetworkValue(got), describeNetwork(c.network))
 		c.mu.Lock()
 		defer c.mu.Unlock()
 		if c.wrong == nil {
@@ -236,6 +243,11 @@ func (c *GRPCClient) connAt(i int) (*grpc.ClientConn, error) {
 	dialOpts := append([]grpc.DialOption{grpc.WithTransportCredentials(insecure.NewCredentials())}, c.opts...)
 	conn, err := grpc.NewClient(c.hosts[i], dialOpts...)
 	if err != nil {
+		// gRPC's message for a target that does not parse quotes the whole target.
+		var urlErr *url.Error
+		if errors.As(err, &urlErr) {
+			return nil, urlErr.Err
+		}
 		return nil, err
 	}
 	c.conns[i] = conn
@@ -270,7 +282,7 @@ func withFailover[T any](c *GRPCClient, ctx context.Context, fn func(ctx context
 		idx := (start + attempt) % len(c.hosts)
 		conn, err := c.connAt(idx)
 		if err != nil {
-			errs = append(errs, fmt.Errorf("%s: dial: %w", c.hosts[idx], err))
+			errs = append(errs, fmt.Errorf("%s: dial: %w", hostLabel(idx), err))
 			c.nextIndex(idx)
 			continue
 		}
@@ -285,7 +297,7 @@ func withFailover[T any](c *GRPCClient, ctx context.Context, fn func(ctx context
 		}
 		result, err := fn(ctx, client)
 		if err != nil {
-			errs = append(errs, fmt.Errorf("%s: %w", c.hosts[idx], err))
+			errs = append(errs, fmt.Errorf("%s: %w", hostLabel(idx), err))
 			c.nextIndex(idx)
 			continue
 		}

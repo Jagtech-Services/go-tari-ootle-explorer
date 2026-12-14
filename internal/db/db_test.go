@@ -82,7 +82,7 @@ func TestMigrate_AppliesCleanlyAgainstRealPostgres(t *testing.T) {
 
 	database, err := Connect(ctx, dsn)
 	if err != nil {
-		t.Skipf("SKIP: no reachable Postgres to test a real migration apply against (tried %s): %v", dsn, err)
+		t.Skipf("SKIP: no reachable Postgres to test a real migration apply against (TEST_POSTGRES_DSN or the local default): %v", err)
 	}
 	defer database.Close()
 
@@ -151,7 +151,7 @@ func TestUpsertValidatorHealth_MergesWithoutClobberingOtherSourcesFields(t *test
 
 	database, err := Connect(ctx, dsn)
 	if err != nil {
-		t.Skipf("SKIP: no reachable Postgres to test real upsert merge semantics against (tried %s): %v", dsn, err)
+		t.Skipf("SKIP: no reachable Postgres to test real upsert merge semantics against (TEST_POSTGRES_DSN or the local default): %v", err)
 	}
 	defer database.Close()
 
@@ -514,7 +514,7 @@ func TestBurnClaimRowMethods_AgainstRealPostgres(t *testing.T) {
 
 	database, err := Connect(ctx, dsn)
 	if err != nil {
-		t.Skipf("SKIP: no reachable Postgres to test real burn_claims row methods against (tried %s): %v", dsn, err)
+		t.Skipf("SKIP: no reachable Postgres to test real burn_claims row methods against (TEST_POSTGRES_DSN or the local default): %v", err)
 	}
 	defer database.Close()
 
@@ -647,7 +647,7 @@ func TestUpsertTemplateRegistryMetadata_MergesWithoutClobberingOtherSourcesField
 
 	database, err := Connect(ctx, dsn)
 	if err != nil {
-		t.Skipf("SKIP: no reachable Postgres to test real upsert merge semantics against (tried %s): %v", dsn, err)
+		t.Skipf("SKIP: no reachable Postgres to test real upsert merge semantics against (TEST_POSTGRES_DSN or the local default): %v", err)
 	}
 	defer database.Close()
 
@@ -776,5 +776,29 @@ func TestUpsertTemplateRegistryMetadata_MergesWithoutClobberingOtherSourcesField
 	}
 	if newName != "" || newAuthor != "" || newBinaryHash != "" || newAtEpoch != 0 {
 		t.Errorf("new row = name=%q author=%q binary_hash=%q at_epoch=%d, want all empty/0 placeholders", newName, newAuthor, newBinaryHash, newAtEpoch)
+	}
+}
+
+// TestConnect_UnparsableDSNErrorQuotesNoneOfIt confirms a DSN that does not parse
+// gives an error with none of the DSN in it. pgx's own message quotes the DSN and
+// masks its password only best effort: here it would keep "s3cret-tail", the half of
+// a password with an unquoted space. No Postgres is needed: parsing fails first.
+func TestConnect_UnparsableDSNErrorQuotesNoneOfIt(t *testing.T) {
+	for _, dsn := range []string{
+		"host=127.0.0.1 user=alice password=hunter2 s3cret-tail",
+		"postgres://alice:s3cret-tail@127.0.0.1:notaport/db",
+	} {
+		_, err := Connect(context.Background(), dsn)
+		if err == nil {
+			t.Fatalf("Connect(%q) error = nil, want a parse error", dsn)
+		}
+		for _, leak := range []string{"s3cret-tail", "hunter2", "alice", "127.0.0.1"} {
+			if strings.Contains(err.Error(), leak) {
+				t.Errorf("Connect() error %q contains %q", err, leak)
+			}
+		}
+		if !strings.Contains(err.Error(), "does not parse") {
+			t.Errorf("Connect() error = %q, want it to say the DSN does not parse", err)
+		}
 	}
 }

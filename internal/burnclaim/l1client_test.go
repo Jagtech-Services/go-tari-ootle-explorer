@@ -233,9 +233,35 @@ func TestGetTipInfo_AllHostsFail(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected an error when every configured host fails, got nil")
 	}
-	for _, host := range []string{"passthrough:///h0", "passthrough:///h1"} {
-		if !strings.Contains(err.Error(), host) {
-			t.Errorf("error %q does not name %s", err, host)
+	for _, label := range []string{"l1[0]", "l1[1]"} {
+		if !strings.Contains(err.Error(), label) {
+			t.Errorf("error %q does not name %s", err, label)
+		}
+	}
+	if strings.Contains(err.Error(), "passthrough:") {
+		t.Errorf("error %q names a configured target, want only labels", err)
+	}
+}
+
+// TestL1Hosts_DialErrorQuotesNoTarget confirms a host gRPC refuses to dial is named
+// by its label alone, on both paths that dial: gRPC's message quotes the whole
+// target, which here carries a user name and password.
+func TestL1Hosts_DialErrorQuotesNoTarget(t *testing.T) {
+	client, err := NewGRPCClient([]string{"unix://alice:s3cret@x\x7fy"}, testL1Network)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, checkErr := client.CheckNetwork(context.Background())
+	_, callErr := client.GetTipInfo(context.Background())
+	for name, err := range map[string]error{"CheckNetwork": checkErr, "GetTipInfo": callErr} {
+		if err == nil || !strings.Contains(err.Error(), "l1[0]: dial: ") {
+			t.Errorf("%s() error = %v, want a dial error naming l1[0]", name, err)
+			continue
+		}
+		for _, leak := range []string{"alice", "s3cret", "unix:"} {
+			if strings.Contains(err.Error(), leak) {
+				t.Errorf("%s() error %q contains %q", name, err, leak)
+			}
 		}
 	}
 }
@@ -299,7 +325,7 @@ func TestL1Hosts_WrongNetworkRefused(t *testing.T) {
 			if confirmed != 0 {
 				t.Errorf("confirmed = %d, want 0", confirmed)
 			}
-			for _, want := range []string{tc.want, "burnclaim runs on esmeralda (0x26)", "passthrough:///h0"} {
+			for _, want := range []string{tc.want, "burnclaim runs on esmeralda (0x26)", "l1[0] reports"} {
 				if !strings.Contains(err.Error(), want) {
 					t.Errorf("error %q does not contain %q", err, want)
 				}
@@ -373,7 +399,7 @@ func TestL1Hosts_UncheckedHostIsCheckedBeforeFirstUse(t *testing.T) {
 	if confirmed != 1 || err == nil || errors.Is(err, ErrWrongNetwork) {
 		t.Fatalf("CheckNetwork = %d, %v; want 1 confirmed and the unreachable host's error", confirmed, err)
 	}
-	if !strings.Contains(err.Error(), "passthrough:///h0: network check:") || strings.Contains(err.Error(), "h1") {
+	if !strings.Contains(err.Error(), "l1[0]: network check:") || strings.Contains(err.Error(), "l1[1]") {
 		t.Errorf("CheckNetwork error %q, want only the first host's failed check", err)
 	}
 
@@ -484,7 +510,7 @@ func TestCheckNetwork_CountsConfirmedHosts(t *testing.T) {
 	if confirmed != 2 {
 		t.Errorf("confirmed = %d, want 2", confirmed)
 	}
-	if err == nil || errors.Is(err, ErrWrongNetwork) || !strings.Contains(err.Error(), "passthrough:///h1: network check:") {
+	if err == nil || errors.Is(err, ErrWrongNetwork) || !strings.Contains(err.Error(), "l1[1]: network check:") {
 		t.Errorf("CheckNetwork error = %v, want the second host's failed check", err)
 	}
 	if status.Code(err) != codes.Unavailable {

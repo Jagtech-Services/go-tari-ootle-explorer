@@ -35,7 +35,7 @@ func connectForReadTests(t *testing.T) *DB {
 
 	database, err := Connect(ctx, dsn)
 	if err != nil {
-		t.Skipf("SKIP: no reachable Postgres to test real read methods against (tried %s): %v", dsn, err)
+		t.Skipf("SKIP: no reachable Postgres to test real read methods against (TEST_POSTGRES_DSN or the local default): %v", err)
 	}
 	t.Cleanup(database.Close)
 

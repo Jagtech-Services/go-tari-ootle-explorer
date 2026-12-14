@@ -37,7 +37,9 @@ func (e *NetworkError) Unwrap() error { return e.Err }
 type StatusError struct {
 	Op         string
 	StatusCode int
-	Body       string
+	// Body is the start of the answer's body, at most 512 bytes, with the base URL's
+	// credentials replaced by "[redacted]" and control characters by spaces.
+	Body string
 }
 
 func (e *StatusError) Error() string {

@@ -41,7 +41,7 @@ func TestSync_AgainstLiveMetadataServerAndRealPostgres(t *testing.T) {
 
 	database, err := db.Connect(ctx, dsn)
 	if err != nil {
-		t.Skipf("SKIP: could not connect to Postgres at %s: %v", dsn, err)
+		t.Skipf("SKIP: could not connect to Postgres (TEST_POSTGRES_DSN): %v", err)
 	}
 	defer database.Close()
 
@@ -62,7 +62,7 @@ func TestSync_AgainstLiveMetadataServerAndRealPostgres(t *testing.T) {
 	// skip/fail here rather than a confusing failure deep inside Sync.
 	entries, err := client.ListFeatured(ctx)
 	if err != nil {
-		t.Skipf("SKIP: live metadata server at %s not reachable: %v", metadataURL, err)
+		t.Skipf("SKIP: live metadata server (TEST_LIVE_METADATA_SERVER_URL) not reachable: %v", err)
 	}
 	if len(entries) == 0 {
 		t.Skip("SKIP: live metadata server returned zero featured templates - nothing to verify Sync against")

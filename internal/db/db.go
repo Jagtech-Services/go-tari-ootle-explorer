@@ -13,12 +13,14 @@ package db
 import (
 	"context"
 	"embed"
+	"errors"
 	"fmt"
 	"io/fs"
 	"sort"
 	"strings"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -36,6 +38,12 @@ type DB struct {
 func Connect(ctx context.Context, dsn string) (*DB, error) {
 	pool, err := pgxpool.New(ctx, dsn)
 	if err != nil {
+		var parseErr *pgconn.ParseConfigError
+		if errors.As(err, &parseErr) {
+			// pgx's message quotes the DSN and masks its password only best effort,
+			// so none of it is passed on.
+			return nil, errors.New("db: connect: the Postgres DSN does not parse (the parser's message is left out: it can quote the password)")
+		}
 		return nil, fmt.Errorf("db: connect: %w", err)
 	}
 	if err := pool.Ping(ctx); err != nil {
